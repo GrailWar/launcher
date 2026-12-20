@@ -1,0 +1,29 @@
+name: Build GrailWar Launcher
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - name: Select Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --no-self-update && rustup override set 1.100.1
+      - name: Build and verify the public Windows client
+        run: ./scripts/build.ps1
+      - name: Check NSIS installation, upgrade and removal on this temporary worker
+        run: ./scripts/test-windows-install.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GrailWar-Launcher-local
+          path: out/windows/local/*-setup.exe
+          if-no-files-found: error
+          retention-days: 7

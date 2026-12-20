@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/launcher/src-tauri", "native/client-runtime/rust"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+clap = { version = "4.5", features = ["derive", "env"] }
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+fs2 = "0.4"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+lru = "0.16"
+parking_lot = "0.12"
+rand = "0.8"
+rayon = "1.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "json", "blocking"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = [] }
+tauri-build = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread","macros","sync","io-util","fs","net","time","process"] }
+tokio-util = { version = "0.7", features = ["io","rt"] }
+url = "2"
+walkdir = "2"
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography","Win32_Security","Win32_System_Memory","Win32_System_Threading","Win32_System_Pipes","Win32_System_Registry","Win32_Storage_FileSystem","Win32_System_LibraryLoader","Win32_System_Diagnostics_ToolHelp","Win32_System_SystemInformation"] }
+zeroize = "1"
+zstd = "0.13"
+gwp = { path = "crates/gwp" }
+gw-platform = { path = "crates/platform" }
+gw-presence = { path = "crates/presence" }
+gw-session = { path = "crates/session" }
+
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"
+codegen-units = 8
+
+[profile.dev]
+debug = 0

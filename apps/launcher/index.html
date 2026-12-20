@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GrailWar Launcher</title>
+  <link rel="icon" type="image/png" href="/logo.png">
+  <link rel="preload" href="/character.png" as="image">
+  <link rel="preload" href="/fonts/unbounded-cyrillic-800-normal.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body>
+  <div id="launcher">
+    <header id="header"></header>
+    <main>
+      <div id="scene" aria-hidden="true"></div>
+      <section id="hero">
+        <div class="eyebrow kicker">Ролевой сервер Garry’s Mod</div>
+        <h1>Война<br>за <span>Грааль</span></h1>
+        <div id="server"></div>
+        <div id="actions"></div>
+        <div id="play-state" role="status" hidden></div>
+      </section>
+    </main>
+    <footer>
+      <button id="client" data-action="diagnostics"></button>
+      <div id="transfer" hidden aria-live="polite"></div>
+      <div class="flex-gap"></div>
+      <div id="discord"></div>
+    </footer>
+  </div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+// Outline icons share a 24×24 grid. Decorative shapes are hidden from assistive technology.
+const paths: Record<string,string> = {
+  close:'M6 6l12 12M6 18 18 6',min:'M5 12h14',max:'M5 5h14v14H5z',
+  external:'M7 17 18 6M7 6h11v11', right:'m9 6 6 6-6 6',down:'m6 9 6 6 6-6',
+  arrow:'M4 12h16m-7-7 7 7-7 7',back:'M20 12H4m7-7-7 7 7 7',
+  user:'M4 21v-2a7 7 0 0 1 7-7h2a7 7 0 0 1 7 7v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z',
+  users:'M3 20v-1a6 6 0 0 1 6-6h1a6 6 0 0 1 6 6v1M13 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0ZM17 4a3.5 3.5 0 0 1 0 7m1 3c2 1 3 2 3 5v1',
+  tune:'M3 6h3m5 0h10M3 12h11m5 0h2M3 18h6m5 0h7M6 4h5v4H6zm8 6h5v4h-5zm-5 6h5v4H9z',
+  settings:'M9 5l1-2h4l1 2 2 1 2-1 2 4-2 2v2l2 2-2 4-2-1-2 1-1 2h-4l-1-2-2-1-2 1-2-4 2-2v-2L3 9l2-4 2 1zm6.2 7a3.2 3.2 0 1 1-6.4 0 3.2 3.2 0 1 1 6.4 0Z',
+  wrench:'M21 7a6 6 0 0 1-7.5 7.5l-6 6a2.8 2.8 0 0 1-4-4l6-6A6 6 0 0 1 17 3l-4 4 4 4z',
+  shield:'M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8.5 11.5l2.5 2.5 5-5',
+  play:'M6 3.5v17L20 12z',stop:'M6 6h12v12H6z',
+  check:'m4 12 5 5L20 6', refresh:'M20 10a8.5 8.5 0 1 0-.8 6M15 10h5V5',
+  monitor:'M3 4h18v13H3zM8 21h8m-4-4v4', download:'M4 15v5h16v-5M12 3v12m-5-5 5 5 5-5',
+  folder:'M2.5 6a1 1 0 0 1 1-1H9l2 2h9a1 1 0 0 1 1 1v11H3zM3 10h18',
+  file:'M5 3h9l5 5v13H5zm9 0v5h5M9 12h6m-6 4h6',
+  box:'m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
+  queue:'M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1',
+  history:'M3 5v5h5M3 10a9 9 0 1 1 1 7m8-10v5l4 2',
+  add:'M12 4v16M4 12h16',trash:'M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15M10 10v7m4-7v7',
+  upload:'M4 15v5h16v-5M12 16V4m-5 5 5-5 5 5',
+  search:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6',
+  pulse:'M2 12h5l3-9 4 18 3-9h5',server:'M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1',
+  wifi:'M2 8q10-9 20 0M5 12q7-6 14 0M8 16q4-3 8 0m-4 3v1',
+  lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2',
+  warning:'M12 3 2 21h20zM12 9v5m0 3v.2',
+  discord:'M8 6 7 4 4.5 5Q1 11 2 17l4 2 1.5-2M16 6l1-2 2.5 1Q23 11 22 17l-4 2-1.5-2M6.5 16q5.5 3 11 0M6 7q6-3 12 0M10 12a1 1.4 0 1 1-2 0 1 1.4 0 1 1 2 0Zm6 0a1 1.4 0 1 1-2 0 1 1.4 0 1 1 2 0Z',
+  steam:'M2 13l6 3m2 3a3 3 0 1 1 2-4m-5 3a3 3 0 0 0 6-1l4-4m-8 1 3-5m9-1a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0Zm-2.5 0a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
+  news:'M5 4h16v14q0 3-3 3H5q-3 0-3-3V9h3zm0 0v14M9 9h8m-8 4h8m-8 4h4',
+  exit:'M10 3H4v18h6m-1-9h12m-5-5 5 5-5 5',
+  book:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+}
+export function icon(name:string,size=20) {
+  return `<svg class="icon" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${name==='play'||name==='stop'?'currentColor':'none'}" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`
+}

@@ -1,0 +1,6 @@
+*.sh text eol=lf
+crates/gwp/vectors/v1/* -text
+*.gwp -text
+*.png -text
+*.ico -text
+*.woff2 -text
