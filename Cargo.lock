@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "grailwar-launcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "fs2",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "grailwar-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "gw-session",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "gw-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ash",
@@ -1707,7 +1707,7 @@ dependencies = [
 
 [[package]]
 name = "gw-presence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1717,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "gw-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "gwp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "gwp-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "gwp",
