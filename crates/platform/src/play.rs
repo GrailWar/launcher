@@ -10,12 +10,51 @@ use anyhow::{Context, Result, bail, ensure};
 use gw_presence::{State, View};
 use gw_session::{TICKET, Ticket, now, seal};
 use std::path::Path;
+use tokio::io::AsyncWriteExt;
 use tokio::{
     io::AsyncReadExt,
     sync::watch,
     time::{Duration, Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+
+pub struct MapLoad {
+    phase: parking_lot::Mutex<&'static str>,
+    enter: tokio::sync::Notify,
+    changed: Box<dyn Fn(&'static str) + Send + Sync>,
+}
+impl MapLoad {
+    pub fn new(changed: impl Fn(&'static str) + Send + Sync + 'static) -> Self {
+        Self {
+            phase: parking_lot::Mutex::new("loading"),
+            enter: tokio::sync::Notify::new(),
+            changed: Box::new(changed),
+        }
+    }
+    pub fn phase(&self) -> &'static str {
+        *self.phase.lock()
+    }
+    fn loaded(&self) -> Result<()> {
+        let mut phase = self.phase.lock();
+        ensure!(*phase == "loading", "Повторный сигнал карты.");
+        *phase = "ready";
+        drop(phase);
+        (self.changed)("ready");
+        Ok(())
+    }
+    pub fn request(&self) -> Result<()> {
+        let mut phase = self.phase.lock();
+        if *phase == "entering" {
+            return Ok(());
+        }
+        ensure!(*phase == "ready", "Карта ещё загружается.");
+        *phase = "entering";
+        drop(phase);
+        (self.changed)("entering");
+        self.enter.notify_one();
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Admission {
@@ -53,13 +92,70 @@ pub struct GameSession<'a> {
     pub cache_mib: usize,
     pub presence: watch::Sender<View>,
     pub cancel: CancellationToken,
+    pub world_ready: Option<&'a (dyn Fn() + Sync)>,
 }
 impl GameSession<'_> {
     pub async fn run(&self) -> Result<()> {
         self.run_with(steam::play).await
     }
+    pub async fn preload(
+        &self,
+        stage: &MapLoad,
+        menu: Option<&crate::standby::Menu>,
+        sent: impl FnOnce(std::net::SocketAddr),
+    ) -> Result<()> {
+        ensure!(
+            self.installed
+                .manifest
+                .resolved()
+                .keys()
+                .any(|p| p.starts_with("maps/") && p.ends_with(".bsp")),
+            "В подписанном GWP нет карты maps/*.bsp. Доступен обычный вход."
+        );
+        if let Some(open) = menu {
+            open.validate(self.game, self.api, self.server)?;
+            ensure!(
+                open.manifest() == self.installed.envelope_id,
+                "Изменился выпуск карты."
+            );
+        }
+        self.run_mode(Some(stage), |game, addr| {
+            if let Some(open) = menu {
+                open.connect(addr)?;
+                sent(addr);
+                Ok(())
+            } else {
+                steam::play_map(game, addr)
+            }
+        })
+        .await
+    }
+    pub async fn run_prepared(
+        &self,
+        menu: &crate::standby::Menu,
+        sent: impl FnOnce(std::net::SocketAddr),
+    ) -> Result<()> {
+        menu.validate(self.game, self.api, self.server)?;
+        ensure!(
+            menu.manifest() == self.installed.envelope_id,
+            "Изменился выпуск клиента."
+        );
+        self.run_with(|_, addr| {
+            menu.connect(addr)?;
+            sent(addr);
+            Ok(())
+        })
+        .await
+    }
     pub(crate) async fn run_with(
         &self,
+        launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
+    ) -> Result<()> {
+        self.run_mode(None, launch_game).await
+    }
+    pub(crate) async fn run_mode(
+        &self,
+        stage: Option<&MapLoad>,
         launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
     ) -> Result<()> {
         let addresses = steam::resolve(&self.server.address).await?;
@@ -79,7 +175,7 @@ impl GameSession<'_> {
         self.presence.send_modify(|p| p.state = State::Connecting);
         let result = tokio::select! {
             _=cancelled.cancelled()=>Ok(()),
-            r=self.bridge(launch,addresses,launch_game)=>r
+            r=self.bridge(launch,addresses,launch_game,stage)=>r
         };
         self.presence.send_modify(|p| p.state = State::Launcher);
         let _ = tokio::fs::remove_file(self.root.join(TICKET)).await;
@@ -92,9 +188,11 @@ impl GameSession<'_> {
         launch: Launch,
         addresses: Vec<std::net::SocketAddr>,
         launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
+        stage: Option<&MapLoad>,
     ) -> Result<()> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let ticket = Ticket {
+            preload_map: stage.is_some(),
             id: launch.id,
             ticket: launch.ticket,
             expires: launch.expires,
@@ -111,7 +209,7 @@ impl GameSession<'_> {
         let mut pipe = ServerOptions::new()
             .first_pipe_instance(true)
             .reject_remote_clients(true)
-            .access_outbound(false)
+            .access_outbound(stage.is_some())
             .max_instances(1)
             .create(ticket.pipe_name())?;
         // Current bridge acknowledges the push before /session returns. When
@@ -138,6 +236,8 @@ impl GameSession<'_> {
         drop(ticket);
         launch_game(self.game, addresses[0])?;
         let mut state = Admission::default();
+        let mut released = stage.is_none();
+        let mut deadline = Instant::now() + Duration::from_secs(expires.saturating_sub(now()));
         let mut connected = false;
         let mut seen = Instant::now();
         let mut next = Instant::now() + Duration::from_secs(15);
@@ -146,6 +246,15 @@ impl GameSession<'_> {
                 ensure!(now() < expires, "Истёк срок подключения. Повторите запуск.")
             }
             tokio::select! {
+                _=tokio::time::sleep_until(deadline), if !released => {
+                    bail!("Время подготовки истекло. Закройте GMod и повторите вход.");
+                }
+                _=async{if let Some(load)=stage {load.enter.notified().await}}, if !released => {
+                    ensure!(state.runtime && stage.is_some_and(|m|m.phase()=="entering") && Instant::now()<deadline,
+                        "Подготовка карты не завершена.");
+                    pipe.write_all(b"P").await?;
+                    released=true;
+                }
                 signal=async {
                     if !connected {pipe.connect().await?;connected=true;}
                     pipe.read_u8().await
@@ -154,9 +263,24 @@ impl GameSession<'_> {
                         if state.world{return Ok(())}
                         bail!("Runtime завершился до входа на сервер.")
                     };
+                    if let Some(load)=stage {
+                        match code {
+                            b'M' if state.runtime && !released => {
+                                deadline=deadline.min(Instant::now()+Duration::from_secs(120));
+                                load.loaded()?;
+                                continue;
+                            }
+                            b'J' if state.runtime => {load.request()?;continue;}
+                            b'W' if !released => bail!("Вход до подтверждения игрока."),
+                            _=>{}
+                        }
+                    }
                     if !state.byte(code)?{return Ok(())}
                     if state.runtime{let _=tokio::fs::remove_file(self.root.join(TICKET)).await;}
-                    if state.world{next=Instant::now();}
+                    if state.world{
+                        if let Some(mark)=self.world_ready {mark();}
+                        next=Instant::now();
+                    }
                 }
                 _=tokio::time::sleep_until(next)=>{
                     match self.api.heartbeat(&id).await {
@@ -190,6 +314,7 @@ impl GameSession<'_> {
         _launch: Launch,
         _addresses: Vec<std::net::SocketAddr>,
         _launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
+        _stage: Option<&MapLoad>,
     ) -> Result<()> {
         bail!("Windows required")
     }

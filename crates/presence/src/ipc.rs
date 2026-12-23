@@ -145,7 +145,7 @@ pub(super) async fn serve(
                     2=>bail!("closed by Discord"),
                     3=>write(&mut io,4,&data).await?,
                     1 if data["evt"]=="ERROR"=>{status.send_replace(Status::Rejected);bail!("Discord error")},
-                    1 if data["cmd"]=="SET_ACTIVITY" && data["nonce"]==nonce && data["evt"].is_null() && pending.is_some()=>{
+                    1 if data["cmd"]=="SET_ACTIVITY" && data["nonce"].as_str()==Some(nonce.to_string().as_str()) && data["evt"].is_null() && pending.is_some()=>{
                         pending=None;
                         status.send_replace(Status::Connected);
                     }

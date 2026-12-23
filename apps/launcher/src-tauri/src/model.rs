@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Settings {
     pub server: String,
     pub auto_update: bool,
+    pub prelaunch: bool,
     pub minimize: bool,
     pub discord: bool,
     pub interval_secs: u64,
@@ -38,6 +39,7 @@ impl Default for Settings {
         Self {
             server: String::new(),
             auto_update: true,
+            prelaunch: false,
             minimize: true,
             discord: true,
             interval_secs: 0,
@@ -104,6 +106,14 @@ impl Feed {
         Some(b)
     }
 }
+#[derive(Default, Serialize, Deserialize, Clone)]
+pub struct JoinTimes {
+    pub key: String,
+    pub normal: Option<u64>,
+    pub menu: Option<u64>,
+    pub map: Option<u64>,
+    pub preparation: Option<u64>,
+}
 pub struct Hub {
     pub root: PathBuf,
     pub settings: Mutex<Settings>,
@@ -116,11 +126,23 @@ pub struct Hub {
     pub refresh: tokio::sync::Mutex<()>,
     pub pinned: Mutex<Option<String>>,
     pub timers: Mutex<Vec<(String, u64)>>,
+    pub menu: Mutex<Option<Arc<gw_platform::standby::Menu>>>,
+    pub handoff: Mutex<Option<std::net::SocketAddr>>,
+    pub map: Mutex<Option<Arc<gw_platform::play::MapLoad>>>,
+    pub times: Mutex<JoinTimes>,
 }
 impl Hub {
     pub fn create(
         root: PathBuf,
     ) -> Result<(Arc<Self>, watch::Receiver<View>, watch::Sender<Status>)> {
+        let history = root.join("join-times.json");
+        let times = history
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.len() < 4096)
+            .and_then(|_| std::fs::read(&history).ok())
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         let path = root.join("settings.json");
         let prefs = if path.exists() {
             (|| -> Result<Settings> {
@@ -155,6 +177,10 @@ impl Hub {
                 refresh: tokio::sync::Mutex::new(()),
                 pinned: Mutex::default(),
                 timers: Mutex::default(),
+                menu: Mutex::default(),
+                handoff: Mutex::default(),
+                map: Mutex::default(),
+                times: Mutex::new(times),
             }),
             rx,
             status,
@@ -196,6 +222,13 @@ impl Hub {
         self.configure();
         self.wake.notify_one();
         Ok(())
+    }
+    pub fn open_menu(&self) -> Option<Arc<gw_platform::standby::Menu>> {
+        let mut current = self.menu.lock();
+        if current.as_ref().is_some_and(|m| !m.alive()) {
+            *current = None;
+        }
+        current.clone()
     }
     pub fn game(&self) -> Result<steam::Game> {
         let hint = self.root.join("steam.json");
@@ -318,7 +351,10 @@ pub fn overview(state: State<'_, Arc<Hub>>) -> Value {
         let v = h.view.borrow();
         (v.state, v.state.label())
     };
-    json!({"config":boot,"problem":err,"settings":h.settings.lock().clone(),
+    let menu = h.open_menu().is_some();
+    let connect = h.handoff.lock().map(|a| a.to_string());
+    let stage = h.map.lock().as_ref().map(|m| m.phase());
+    json!({"config":boot,"problem":err,"settings":h.settings.lock().clone(),"menu":menu,"connect":connect,"mapStage":stage,
         "discord":status,"activity":state,"label":label,"progress":h.progress.lock().clone(),
         "busy":h.cancel.lock().is_some(),"version":VERSION})
 }
@@ -379,7 +415,7 @@ pub async fn diagnostics(
             "release_keys":trust.manifest_keys.len(),"updater":!trust.updater_key.is_empty(),
             "vulkan":gpu.as_ref().and_then(|g|g.as_ref().ok()),
             "gpu_error":gpu.and_then(|r|r.err()).map(error),"game_running":steam::running().ok(),
-            "free":fs2::available_space(&s.root).ok(),"timings":s.timers.lock().clone()});
+            "free":fs2::available_space(&s.root).ok(),"timings":s.timers.lock().clone(),"joins":s.times.lock().clone()});
         if extended {
             let bytes = std::fs::read_dir(s.root.join("objects"))
                 .into_iter()

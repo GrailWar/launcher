@@ -3,6 +3,7 @@
 param(
     [string]$PublicConfig = "$PSScriptRoot\..\configs\client.json",
     [switch]$Distribution,
+    [switch]$TrustedBuild,
     [switch]$SkipNpm,
     [switch]$SkipTests
 )
@@ -13,7 +14,7 @@ $Public = Get-Content -Raw -Encoding utf8 -LiteralPath $ConfigFile | ConvertFrom
 $OldConfig = $env:GW_CLIENT_CONFIG
 $OldTrust = $env:GW_REQUIRE_TRUST
 $env:GW_CLIENT_CONFIG = $ConfigFile
-$env:GW_REQUIRE_TRUST = if ($Distribution) {'1'} else {'0'}
+$env:GW_REQUIRE_TRUST = if ($Distribution -or $TrustedBuild) {'1'} else {'0'}
 function Assert-LauncherStep([string]$Step) {
     if ($LASTEXITCODE -ne 0) {throw "Failed at $Step, exit $LASTEXITCODE"}
 }
@@ -41,8 +42,9 @@ try {
     $Dest = "$Root\out\windows\$Flavour"
     New-Item -ItemType Directory -Force -Path $Dest | Out-Null
     $Options = @{version=$Version}
-    if ($Distribution) {
+    if ($Distribution -or $TrustedBuild) {
         $Options = Get-Content -Raw -Encoding utf8 -LiteralPath "$Root\configs\launcher-updater.json" | ConvertFrom-Json
+        $Options.bundle.createUpdaterArtifacts = [bool]$Distribution
         $Options | Add-Member -NotePropertyName version -NotePropertyValue $Version
         $Options.plugins.updater | Add-Member -NotePropertyName pubkey -NotePropertyValue $Public.updater_key
     }

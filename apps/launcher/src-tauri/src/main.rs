@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod actions;
+#[path = "../../../shared/updater.rs"]
+mod updater;
 #[path = "../../../shared/desktop.rs"]
 mod desktop;
 mod model;
@@ -69,6 +71,7 @@ fn main() {
             model::diagnostics,
             model::report,
             actions::perform,
+            actions::enter_map,
             actions::cancel
         ])
         .run(tauri::generate_context!())

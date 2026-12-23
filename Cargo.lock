@@ -1596,6 +1596,7 @@ dependencies = [
  "gw-platform",
  "gw-presence",
  "gw-session",
+ "gwp",
  "parking_lot",
  "serde",
  "serde_json",

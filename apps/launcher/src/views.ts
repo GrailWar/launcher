@@ -1,19 +1,20 @@
 import { $,action,esc,ib,icon,hide,integer,size,show } from '../../shared/ui'
 
 export type Settings={
-  server:string,auto_update:boolean,minimize:boolean,discord:boolean,interval_secs:number,consent:boolean,cache_mib:number,
+  server:string,auto_update:boolean,prelaunch:boolean,minimize:boolean,discord:boolean,interval_secs:number,consent:boolean,cache_mib:number,
   graphics:{dxvk:boolean,cef:boolean},limits:{connections:number,kib_per_sec:number}
 }
 export type Server={id:string,session_title?:string,address:string,state:string,age:number,players:number|null,capacity:number|null,channel:string,generation?:number,play?:{kind:'participant'|'admin'|'gm',event:number,title?:string}|null}
 type Post={kind:string,title:string,slug:string}
 export type Progress={phase:string,done:number,total:number,bytes_per_sec:number,remaining:number,eta_secs:number|null}
 type Config={news:Post[],servers:Server[],discord:{interval_secs:number},maintenance:boolean,dxvk:boolean,cef:boolean,gmod_builds:string[]|null,updater:string}
-export type Overview={config:Config|null,problem:string|null,discord:string,activity:'launcher'|'updating'|'connecting'|{playing:{started:number}},label:string,settings:Settings,busy:boolean,version:string,progress:Progress|null}
+export type Overview={config:Config|null,problem:string|null,discord:string,activity:'launcher'|'updating'|'connecting'|{playing:{started:number}},label:string,settings:Settings,busy:boolean,version:string,progress:Progress|null,menu:boolean,connect:string|null,mapStage:'loading'|'ready'|'entering'|null}
 type Game={steam:string,branch:string,directory:string,build:string}
-export type Info={game:Game|null,installed:[number,string]|null,problem:string|null,game_running:boolean|null,free:number|null,
+type JoinTimes={normal:number|null,menu:number|null,map:number|null,preparation:number|null}
+export type Info={joins?:JoinTimes,game:Game|null,installed:[number,string]|null,problem:string|null,game_running:boolean|null,free:number|null,
   release_keys:number,updater:boolean,cache?:number,timings:[string,number][],gpu_error:string|null,vulkan:{name:string,api:string,driver:string,supported:boolean,missing:string[]}[]|null}
 export const discord:Record<string,string>={unconfigured:'Ожидает настройки проекта',disabled:'Отключено',connected:'Подключено',rejected:'Discord отклонил запрос',searching:'Поиск приложения'}
-export const phases:Record<string,string>={prepare:'Проверяем готовность',launcher:'Обновляем лаунчер',verify:'Проверяем пакеты',download:'Загружаем файлы',install:'Устанавливаем ресурсы',inspect:'Сверяем содержимое',activate:'Активируем выпуск',ready:'Клиент подготовлен'}
+export const phases:Record<string,string>={prepare:'Проверяем готовность',prelaunch:'Ждём запуска GMod в Steam',launcher:'Обновляем лаунчер',verify:'Проверяем пакеты',download:'Загружаем файлы',install:'Устанавливаем ресурсы',inspect:'Сверяем содержимое',activate:'Активируем выпуск',ready:'Клиент подготовлен'}
 const states:Record<string,string>={OFFLINE:'Не в сети',LOBBY:'Лобби',GM_GAME:'В игре',MAINTENANCE:'Технические работы'}
 export const isOnline=(s:Server)=>s.age<60&&(s.state==='LOBBY'||s.state==='GM_GAME')
 export const canJoin=(s:Server)=>isOnline(s)&&!!s.play&&(
@@ -78,6 +79,7 @@ export function preferences(o:Overview,tab='general'){
     <div class="panes">
     <div data-pane="general">
       ${toggle('auto_update',s.auto_update,'Автообновление','Готовить игровые файлы к запуску при входе и выходе обновлений.')}
+      ${toggle('prelaunch',s.prelaunch,'Быстрый вход','При наличии места на игре запускать GMod до меню после автообновления. Workshop пропускается только на этот запуск. Вход на сервер по кнопке.')}
       ${toggle('minimize',s.minimize,'Сворачивать после входа','Лаунчер поддерживает игровую сессию в фоне.')}
       <div class="pref">${desc('Папка Steam','Определяется по реестру Windows или указывается вручную.')}<div class="row">${action('choose','Выбрать','folder','lite')}${ib('reset-steam','Вернуть автоопределение','refresh')}</div></div>
     </div>
@@ -121,11 +123,22 @@ export function readSettings(original:Settings){
   const n=(name:string)=>Number(values.get(name))
   const interval=n('interval_secs')
   if(interval>0&&interval<20){setTab('discord');$('#form-error').textContent='Укажите 0 или от 20 до 300 секунд.';return}
-  return {...original,auto_update:values.has('auto_update'),minimize:values.has('minimize'),discord:values.has('discord'),consent:values.has('consent'),
+  return {...original,auto_update:values.has('auto_update'),prelaunch:values.has('prelaunch'),minimize:values.has('minimize'),discord:values.has('discord'),consent:values.has('consent'),
     cache_mib:n('cache_mib'),interval_secs:interval,graphics:{dxvk:values.has('dxvk'),cef:values.has('cef')},limits:{connections:n('connections'),kib_per_sec:n('kib_per_sec')}}
 }
 function stat(label:string,v:unknown,tone=''){
   return `<div class="stat"><span>${esc(label)}</span><b class="selectable ${tone}">${esc(v)}</b></div>`
+}
+function joinStats(t?:JoinTimes){
+  const ms=(n?:number|null)=>n==null?'Нет замера':integer(n)+' мс'
+  const delta=t?.normal&&t.map!=null?(1-t.map/t.normal)*100:null
+  const change=delta==null?'Нужны оба входа':delta===0?'Без изменений':(delta>0?'Меньше на ':'Больше на ')+Math.abs(delta).toFixed(1).replace('.',',')+'%'
+  return `<h3>От «Играть» до входа в мир</h3><div class="stats">
+    ${stat('Обычный запуск',ms(t?.normal))}${stat('Карта загружена заранее',ms(t?.map))}
+    ${stat('Время ожидания',change,delta!=null&&delta>0?'good':'')}
+    ${stat('Подготовка карты до клика',ms(t?.preparation))}
+    ${stat('Запуск из меню GMod',ms(t?.menu))}</div>
+    <small>Последние успешные входы в одну сессию на одной сборке. Сравнивайте одну и ту же карту. Предварительная загрузка считается отдельно.</small>`
 }
 export function diagnostics(o:Overview,d:Info){
   const g=d.game
@@ -145,6 +158,7 @@ export function diagnostics(o:Overview,d:Info){
     ${d.vulkan?.map(v=>stat(v.name,`Vulkan ${v.api} · ${v.driver}`)+stat('Требования DXVK',v.supported?'Базовая проверка пройдена':v.missing.join(', '),v.supported?'good':'gold')).join('')||stat('Vulkan',d.gpu_error||'Нет доступных устройств')}
     ${d.timings.slice(-3).map(([k,t])=>stat(k,integer(t)+' мс')).join('')}
     </div>
+    ${joinStats(d.joins)}
     <h3>Обслуживание</h3>
     <div class="tools">
       ${action('repair','Проверить и восстановить','shield','lite',disabled)}

@@ -3,6 +3,7 @@ name="grailwar-launcher"
 version.workspace=true
 edition.workspace=true
 [dependencies]
+gwp.workspace=true
 anyhow.workspace=true
 gw-platform.workspace=true
 gw-session.workspace=true

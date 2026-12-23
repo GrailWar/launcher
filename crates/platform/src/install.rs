@@ -146,9 +146,20 @@ fn ready_files(
 }
 impl Update<'_> {
     pub async fn execute(&self) -> Result<Installed> {
+        self.prepare(None).await
+    }
+    pub async fn recheck(&self, menu: &crate::standby::Menu) -> Result<Installed> {
+        self.prepare(Some(menu)).await
+    }
+    async fn prepare(&self, menu: Option<&crate::standby::Menu>) -> Result<Installed> {
         let _lock = exclusive(self.root)?;
-        ensure!(!running()?, "Закройте игру перед обновлением.");
-        let layout = crate::uninstall::tracked_layout(self.root, &self.game.directory)?;
+        let layout = if let Some(menu) = menu {
+            menu.validate(self.game, self.api, self.server)?;
+            Layout::in_use(&self.game.directory, self.root)?
+        } else {
+            ensure!(!running()?, "Закройте игру перед обновлением.");
+            crate::uninstall::tracked_layout(self.root, &self.game.directory)?
+        };
         let mut old = layout.current()?;
         layout.check_unknown(&old)?;
         let channel = &self.server.channel;
@@ -158,6 +169,12 @@ impl Update<'_> {
             cached_manifest(&layout, &old, self.api, self.server).ok()
         };
         let fast = cached.is_some();
+        if let Some(menu) = menu {
+            ensure!(
+                fast && menu.manifest() == old.manifest,
+                "Выпуск изменился. Закройте GMod и обновите клиент."
+            );
+        }
         let (env, mut m) = match cached {
             Some(pair) => pair,
             None => self
@@ -216,6 +233,10 @@ impl Update<'_> {
         })
         .await??;
         if !need.is_empty() {
+            ensure!(
+                menu.is_none(),
+                "Повреждены файлы. Закройте GMod для восстановления."
+            );
             Downloader::new(
                 &layout.objects(),
                 self.limits.clone(),
@@ -248,7 +269,11 @@ impl Update<'_> {
             .await??;
             if ready {
                 check(&self.cancel)?;
-                ensure!(!running()?, "Игра уже запущена.");
+                if let Some(menu) = menu {
+                    menu.validate(self.game, self.api, self.server)?;
+                } else {
+                    ensure!(!running()?, "Игра уже запущена.");
+                }
                 let hashes = previous
                     .components
                     .into_iter()
@@ -265,6 +290,10 @@ impl Update<'_> {
             old = previous;
             m = signed;
         }
+        ensure!(
+            menu.is_none(),
+            "Нужно обновить клиент или графику. Закройте GMod и повторите."
+        );
         let mut keys = Keys {
             signing: self.api.trust.keys()?,
             ..Keys::default()

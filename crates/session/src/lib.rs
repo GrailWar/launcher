@@ -71,6 +71,8 @@ pub fn product_dir(name: &str) -> Result<PathBuf> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ticket {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preload_map: bool,
     pub id: String,
     pub ticket: String,
     pub channel: String,

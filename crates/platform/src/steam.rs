@@ -190,6 +190,10 @@ pub fn pe64(p: &Path) -> Result<bool> {
 }
 #[cfg(windows)]
 pub fn running() -> Result<bool> {
+    Ok(!game_pids()?.is_empty())
+}
+#[cfg(windows)]
+pub(crate) fn game_pids() -> Result<Vec<u32>> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::*,
@@ -210,7 +214,7 @@ pub fn running() -> Result<bool> {
             CloseHandle(handle);
             return Err(err.into());
         }
-        let mut found = false;
+        let mut found = Vec::new();
         while ok != 0 {
             let n = data
                 .szExeFile
@@ -222,8 +226,7 @@ pub fn running() -> Result<bool> {
                 name.to_ascii_lowercase().as_str(),
                 "gmod.exe" | "gmod_win64.exe" | "gmod_win32.exe"
             ) {
-                found = true;
-                break;
+                found.push(data.th32ProcessID);
             }
             ok = Process32NextW(handle, &mut data);
         }
@@ -271,9 +274,17 @@ pub fn arguments(addr: SocketAddr) -> Vec<String> {
     ]
 }
 pub fn play(game: &Game, addr: SocketAddr) -> Result<()> {
+    launch(game, arguments(addr))
+}
+pub(crate) fn play_map(game: &Game, addr: SocketAddr) -> Result<()> {
+    let mut args = arguments(addr);
+    args.insert(3, "-noworkshop".into());
+    launch(game, args)
+}
+fn launch(game: &Game, args: Vec<String>) -> Result<()> {
     ensure!(!running()?, "Закройте Garry’s Mod перед запуском.");
     Command::new(&game.steam)
-        .args(arguments(addr))
+        .args(args)
         .spawn()
         .context("Не удалось открыть Steam.")?;
     Ok(())

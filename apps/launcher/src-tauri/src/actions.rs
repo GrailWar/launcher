@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use gw_platform::{
-    api::{Api, Bootstrap, allowed_page},
+    api::{Api, Bootstrap},
     download::progress,
     identity::Device,
     install,
@@ -14,18 +14,17 @@ use gw_platform::{
 use gw_presence::State as Activity;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Instant};
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_updater::UpdaterExt;
+
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Play,
+    LoadMap,
+    Prelaunch,
     Install,
     Repair,
     Restore,
@@ -64,37 +63,21 @@ impl Job {
             !api.trust.updater_key.is_empty() && !b.updater.is_empty(),
             "Обновление лаунчера ещё не настроено владельцем проекта."
         );
-        let address = allowed_page(&api.trust.origin, &b.updater)?;
-        let updater = self
-            .app
-            .updater_builder()
-            .endpoints(vec![address])?
-            .pubkey(&api.trust.updater_key)
-            .timeout(Duration::from_secs(60))
-            .build()?;
-        let Some(update) = updater
-            .check()
-            .await
-            .context("Не удалось проверить версию лаунчера.")?
+        let Some(update) = crate::updater::check(&self.app, api, &b.updater, "Launcher").await?
         else {
             return Ok(false);
         };
         self.check()?;
-        let url = &update.download_url;
-        ensure!(
-            url.scheme() == "https"
-                && url.host_str() == Some("github.com")
-                && url.path().contains("/releases/download/")
-                && url.port().is_none()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && !update.signature.is_empty(),
-            "Некорректный источник обновления."
-        );
         ensure!(
             !steam::running()?,
             "Закройте Garry’s Mod перед установкой новой версии."
         );
+        if let Some(notes) = &update.body {
+            use tauri::Emitter;
+            let _ = self
+                .app
+                .emit("release-notes", format!("{} · {}", update.version, notes));
+        }
         self.updating();
         let mut got = 0u64;
         let mut last = Instant::now();
@@ -108,9 +91,7 @@ impl Job {
             },||{})=>r.context("Ошибка скачивания или подписи обновления.")?
         };
         self.check()?;
-        update
-            .install(bytes)
-            .context("Установка новой версии не удалась.")?;
+        crate::updater::install(update, bytes).context("Установка новой версии не удалась.")?;
         Ok(true)
     }
     async fn maintenance(&self, op: Operation) -> Result<String> {
@@ -148,6 +129,8 @@ impl Job {
         target: Option<PlayTarget>,
     ) -> Result<String> {
         let h = &self.hub;
+        let initiated = Instant::now();
+        let joining = matches!(op, Operation::Play | Operation::LoadMap);
         if matches!(op, Operation::Clean | Operation::Restore | Operation::Steam) {
             return self.maintenance(op).await;
         }
@@ -187,7 +170,17 @@ impl Job {
         ensure!(!b.maintenance, "Проводятся технические работы.");
         let game = h.game()?;
         let server = s.select(&b).context("Выберите доступный сервер.")?;
-        if op == Operation::Play {
+        let early = op == Operation::Prelaunch
+            || auto && s.prelaunch && server.joinable() && server.generation > 0;
+        if early {
+            b.allow(&server.id, &game.build)?;
+            ensure!(
+                server.generation > 0,
+                "Нет подтверждённого выпуска клиента."
+            );
+        }
+        let menu = if joining { h.open_menu() } else { None };
+        if joining {
             b.allow(&server.id, &game.build)?;
             let target = target.context("Сначала выберите доступную игру.")?;
             ensure!(
@@ -218,7 +211,7 @@ impl Job {
         h.save_timing("Регистрация устройства", start);
         self.check()?;
         let start = Instant::now();
-        let updated = install::Update {
+        let update = install::Update {
             root: &h.root,
             game: &game,
             api: &api,
@@ -244,16 +237,81 @@ impl Job {
                 })
             },
             cancel: self.cancel.clone(),
-        }
-        .execute()
-        .await?;
+        };
+        let updated = match &menu {
+            Some(open) => update.recheck(open).await?,
+            None => update.execute().await?,
+        };
         h.save_timing("Проверка и подготовка клиента", start);
         self.check()?;
-        if op == Operation::Play {
+        if early {
+            h.update(&self.app, progress("prelaunch", 0, 0));
+            let at = Instant::now();
+            let open =
+                gw_platform::standby::Menu::open(&game, &api, server, &updated, &self.cancel)
+                    .await?;
+            *h.menu.lock() = Some(Arc::new(open));
+            h.save_timing("Старт процесса GMod", at);
+            return Ok(
+                "GMod запускается. Дождитесь главного меню и нажмите «Войти» в лаунчере.".into(),
+            );
+        }
+        if joining {
+            let preload = op == Operation::LoadMap;
+            let times = Arc::new(Mutex::new((initiated, None::<u64>)));
+            let stage = if preload {
+                let weak = Arc::downgrade(h);
+                let stamp = times.clone();
+                let app = self.app.clone();
+                Some(Arc::new(gw_platform::play::MapLoad::new(move |phase| {
+                    if phase == "ready" {
+                        stamp.lock().1 = Some(initiated.elapsed().as_millis() as u64);
+                    }
+                    if phase == "entering" {
+                        stamp.lock().0 = Instant::now();
+                    }
+                    if let Some(h) = weak.upgrade() {
+                        h.publish(&app)
+                    }
+                })))
+            } else {
+                None
+            };
+            *h.map.lock() = stage.clone();
             *h.progress.lock() = None;
             h.view.send_modify(|v| v.state = Activity::Connecting);
             h.publish(&self.app);
+            let key = format!(
+                "{}:{}:{}:{}",
+                server.id,
+                server.play.as_ref().map_or(0, |p| p.event),
+                game.build,
+                updated.envelope_id
+            );
+            let mark = || {
+                let (start, prepare) = *times.lock();
+                let ms = start.elapsed().as_millis() as u64;
+                let mut stats = h.times.lock();
+                if stats.key != key {
+                    *stats = crate::model::JoinTimes {
+                        key: key.clone(),
+                        ..Default::default()
+                    };
+                }
+                if preload {
+                    stats.map = Some(ms);
+                    stats.preparation = prepare;
+                } else if menu.is_some() {
+                    stats.menu = Some(ms)
+                } else {
+                    stats.normal = Some(ms)
+                }
+                if let Ok(data) = serde_json::to_vec(&*stats) {
+                    let _ = gw_session::atomic(&h.root.join("join-times.json"), &data);
+                }
+            };
             let session = GameSession {
+                world_ready: Some(&mark),
                 api: &api,
                 root: &h.root,
                 server,
@@ -264,7 +322,23 @@ impl Job {
                 presence: h.view.clone(),
                 cancel: self.cancel.clone(),
             };
-            session.run().await?;
+            if let Some(load) = stage {
+                session
+                    .preload(&load, menu.as_deref(), |addr| {
+                        *h.handoff.lock() = Some(addr);
+                        h.publish(&self.app);
+                    })
+                    .await?;
+            } else if let Some(open) = &menu {
+                session
+                    .run_prepared(&open, |addr| {
+                        *h.handoff.lock() = Some(addr);
+                        h.publish(&self.app);
+                    })
+                    .await?;
+            } else {
+                session.run().await?;
+            }
             if s.minimize
                 && let Some(window) = self.app.get_webview_window("main")
             {
@@ -281,6 +355,8 @@ impl Job {
 }
 impl Drop for Job {
     fn drop(&mut self) {
+        *self.hub.map.lock() = None;
+        *self.hub.handoff.lock() = None;
         *self.hub.pinned.lock() = None;
         self.hub.view.send_modify(|v| v.state = Activity::Launcher);
         *self.hub.progress.lock() = None;
@@ -309,6 +385,16 @@ pub async fn perform(
     job.execute(api, settings, operation, target)
         .await
         .map_err(error)
+}
+#[tauri::command]
+pub fn enter_map(state: State<'_, Arc<Hub>>) -> Reply<()> {
+    let stage = state
+        .map
+        .lock()
+        .clone()
+        .context("Нет подготовленной карты.")
+        .map_err(error)?;
+    stage.request().map_err(error)
 }
 #[tauri::command]
 pub fn cancel(state: State<'_, Arc<Hub>>) {

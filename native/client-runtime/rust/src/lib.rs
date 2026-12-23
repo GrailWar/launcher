@@ -18,8 +18,81 @@ struct Runtime {
     paths: Vec<CString>,
     proof_sent: bool,
     world: bool,
+    map: MapState,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum MapState {
+    Direct,
+    Loading,
+    Waiting(u64),
+    Requested(u64),
+    Released,
+}
+
+// Only the game thread reads this pipe. Never block that thread waiting for the UI.
+#[cfg(windows)]
+fn released(pipe: &mut File) -> Result<bool> {
+    use std::{io::Read, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    let mut available = 0;
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            &mut available,
+            ptr::null_mut(),
+        )
+    };
+    ensure!(ok != 0, "Лаунчер закрыл подготовку карты.");
+    if available == 0 {
+        return Ok(false);
+    }
+    let mut command = [0u8];
+    pipe.read_exact(&mut command)?;
+    ensure!(command == *b"P", "Неверная команда входа.");
+    Ok(true)
+}
+#[cfg(not(windows))]
+fn released(_: &mut File) -> Result<bool> {
+    anyhow::bail!("Windows required")
+}
+
 impl Runtime {
+    fn stage(&mut self, name: &str, pressed: bool) -> Result<i32> {
+        if matches!(self.map, MapState::Direct | MapState::Released) {
+            return Ok(0);
+        }
+        let now = now();
+        if self.map == MapState::Loading {
+            ensure!(
+                !name.is_empty() && name.len() <= 128 && !name.contains(['/', '\\']),
+                "Некорректная карта."
+            );
+            let path = format!("maps/{}.bsp", name.to_ascii_lowercase());
+            let mut header = [0; 4];
+            ensure!(
+                self.vfs.read(&path, 0, &mut header)? == 4 && header == *b"VBSP",
+                "Карта не найдена в подписанном GWP."
+            );
+            self.map = MapState::Waiting((now + 120).min(self.ticket.expires.saturating_sub(8)));
+            self.pipe.write_all(b"M")?;
+        }
+        let (MapState::Waiting(until) | MapState::Requested(until)) = self.map else {
+            anyhow::bail!("invalid map state")
+        };
+        ensure!(now < until, "Время ожидания входа истекло.");
+        if pressed && matches!(self.map, MapState::Waiting(_)) {
+            self.pipe.write_all(b"J")?;
+            self.map = MapState::Requested(until);
+        }
+        if released(&mut self.pipe)? {
+            self.map = MapState::Released;
+            return Ok(0);
+        }
+        Ok((until - now) as i32)
+    }
     fn load(address: &str) -> Result<Self> {
         Self::mount(address, &data_dir()?, &Trust::load()?)
     }
@@ -65,7 +138,7 @@ impl Runtime {
             .map(CString::new)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut options = OpenOptions::new();
-        options.write(true);
+        options.write(true).read(ticket.preload_map);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -76,6 +149,11 @@ impl Runtime {
             .context("Нет связи с лаунчером.")?;
         pipe.write_all(b"R")?;
         Ok(Self {
+            map: if ticket.preload_map {
+                MapState::Loading
+            } else {
+                MapState::Direct
+            },
             vfs,
             pipe,
             ticket,
@@ -161,10 +239,20 @@ pub unsafe extern "C" fn gw_runtime_script(path: *const c_char, out: *mut u8, ca
     })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gw_runtime_stage(map: *const c_char, pressed: bool) -> i32 {
+    with(-1, |rt| {
+        ensure!(!map.is_null(), "Карта не определена.");
+        rt.stage(unsafe { CStr::from_ptr(map) }.to_str()?, pressed)
+    })
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gw_runtime_proof(out: *mut u8, cap: usize) -> bool {
     with(false, |rt| {
         ensure!(
-            !out.is_null() && !rt.proof_sent && rt.ticket.expires > now(),
+            !out.is_null()
+                && !rt.proof_sent
+                && rt.ticket.expires > now()
+                && matches!(rt.map, MapState::Direct | MapState::Released),
             "Допуск уже выдан или просрочен."
         );
         let t = &rt.ticket;

@@ -13,6 +13,7 @@ extern "C" {
     const char* gw_runtime_path(size_t);
     int32_t gw_runtime_script(const char*, uint8_t*, size_t);
     bool gw_runtime_proof(uint8_t*, size_t);
+    int32_t gw_runtime_stage(const char*, bool);
     bool gw_runtime_world();
 }
 
@@ -63,6 +64,12 @@ LUA_FUNCTION(GWCompile) {
     if (LUA->PCall(3, 1, 0) != 0) return failure(LUA, "CompileString failed");
     return 1;
 }
+LUA_FUNCTION(GWStage) {
+    const int32_t seconds = gw_runtime_stage(LUA->CheckString(1), LUA->GetBool(2));
+    if (seconds < 0) return failure(LUA);
+    LUA->PushNumber(seconds);
+    return 1;
+}
 LUA_FUNCTION(GWProof) {
     std::array<uint8_t, 512> data{};
     if (!gw_runtime_proof(data.data(), data.size())) return failure(LUA);
@@ -89,6 +96,7 @@ GMOD_MODULE_OPEN() {
     bind("open", GWOpen);
     bind("compile", GWCompile);
     bind("proof", GWProof);
+    bind("stage", GWStage);
     bind("world", GWWorld);
     bind("close", GWClose);
     LUA->SetField(-2, "GrailWarRuntime");

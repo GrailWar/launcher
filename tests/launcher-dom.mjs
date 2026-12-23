@@ -58,6 +58,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
 }
 for(const [u,grant] of [[null,null],[null,seat],[user,null],[user,{kind:'participant',event:0}],[user,{kind:'wrong',event:0}]]){
   const f=await fixture(u,grant)
+  assert(!f.d.querySelector('[data-action="prelaunch"]'))
   assert(f.button().disabled)
   f.button().click();await tick()
   assert.equal(f.runs().length,0)
@@ -104,6 +105,31 @@ for(const grant of [seat,{kind:'gm',event:0},{kind:'admin',event:0}]){
   assert(!f.d.querySelector('[data-action="servers"]'))
   f.finish()
 }
+{
+  const f=await fixture(user,seat)
+  await f.click('prelaunch')
+  assert.match(f.d.querySelector('#modal').textContent,/Workshop/)
+  assert.equal(f.runs().length,0)
+  await f.click('run/prelaunch')
+  assert.deepEqual(f.runs().map(v=>v.operation),['prelaunch'])
+  assert.equal(f.runs()[0].target,null)
+  f.model.menu=true
+  await f.update()
+  assert.match(f.button().textContent,/Войти/)
+  assert(!f.d.querySelector('[data-action="prelaunch"]'))
+  f.second.play=null
+  await f.update()
+  assert(f.button().disabled)
+  f.second.play=seat
+  await f.update()
+  await f.click('play')
+  assert.equal(f.runs()[1].target.event,seat.event)
+  f.model.busy=true;f.model.activity='connecting';f.model.connect='127.0.0.1:27015'
+  await f.update()
+  await f.click('join-help')
+  assert.match(f.d.querySelector('#modal pre').textContent,/^connect 127\.0\.0\.1:27015$/)
+  f.finish()
+}
 const stale=await fixture(user,seat,false)
 await stale.click('play')
 assert(stale.d.querySelector('[data-action="accept"]'))
@@ -118,4 +144,4 @@ auto.second.generation++;await auto.update()
 assert.equal(auto.runs().length,2)
 assert(auto.runs().every(x=>x.operation==='auto'))
 auto.finish()
-console.log('Launcher DOM passed: signed out, blocked, seat, GM, admin, auto-selection, one-click, revocation, expired status, consent race, release change.')
+console.log('Launcher DOM passed: signed out, blocked, seat, GM, admin, auto-selection, one-click, revocation, expired status, consent race, release change, prelaunch and handoff.')

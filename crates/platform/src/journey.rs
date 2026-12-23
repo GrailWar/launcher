@@ -116,6 +116,8 @@ async fn client_journey() -> Result<()> {
     let start = std::time::Instant::now();
     ensure!(fast.execute().await?.envelope_id == installed.envelope_id);
     println!("signed cached preflight {:?}", start.elapsed());
+    #[cfg(windows)]
+    crate::standby::exercise(&fast,&installed).await?;
     ensure!(
         layout.current()?.transaction == before,
         "cached launch should not rewrite the installation"
@@ -187,6 +189,7 @@ async fn client_journey() -> Result<()> {
             device: &id,
             cache_mib: 8,
             presence,
+            world_ready: None,
             cancel: CancellationToken::new(),
         };
         tokio::time::timeout(std::time::Duration::from_secs(30), handoff(&session, rx)).await??;

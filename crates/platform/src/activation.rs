@@ -68,6 +68,35 @@ fn copy_checked(src: &Path, dst: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 impl Layout {
+    // A running client must never trigger recovery, directory creation or swaps.
+    pub(crate) fn in_use(game: &Path, root: &Path) -> Result<Self> {
+        let base = game.join(".grailwar-platform");
+        for path in [
+            game,
+            root,
+            &base,
+            &game.join("garrysmod"),
+            &game.join("garrysmod/addons"),
+            &base.join("stock"),
+            &root.join("objects"),
+            &root.join("releases"),
+        ] {
+            let meta = path.symlink_metadata()?;
+            ensure!(
+                meta.is_dir() && !link(&meta),
+                "Небезопасный каталог клиента."
+            );
+        }
+        ensure!(
+            !base.join("pending.json").try_exists()?,
+            "Закройте GMod для восстановления клиента."
+        );
+        Ok(Self {
+            game: game.into(),
+            root: root.into(),
+            base,
+        })
+    }
     pub fn new(game: &Path, root: &Path) -> Result<Self> {
         ensure!(
             !link(&game.symlink_metadata()?) && !link(&root.symlink_metadata()?),

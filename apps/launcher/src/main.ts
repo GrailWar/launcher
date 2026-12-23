@@ -51,20 +51,24 @@ function render(){
   $('#launcher').classList.toggle('session',session)
   html($('#server'),serverRow(data))
   const ready=playable()
-  const play=busy?(playing?'Завершить':session?'Отменить вход':'Отменить'):'Играть'
-  html($('#actions'),`<button id="play" ${busy||ready?'':'disabled aria-describedby="play-state"'} data-action="${busy?'cancel':'play'}" class="${busy?'secondary':''}">
-    ${icon(busy?'stop':'play',busy?16:21)}${play}</button>
+  const staged=busy&&!playing&&data.mapStage==='ready'
+  const stop=busy&&!staged
+  const play=stop?(playing?'Завершить':session?'Отменить вход':'Отменить'):!staged&&data.menu?'Войти':'Играть'
+  html($('#actions'),`<button id="play" ${busy||ready?'':'disabled aria-describedby="play-state"'} data-action="${staged?'enter-map':stop?'cancel':'play'}" class="${stop?'secondary':''}">
+    ${icon(stop?'stop':'play',stop?16:21)}${play}</button>
     ${ib('diagnostics','Диагностика и восстановление','wrench',22,'service')}`)
   const hint=$('#play-state')
-  hint.hidden=busy?!session:!!ready
+  hint.hidden=busy?!session:!!ready&&!data.menu&&!ready.generation
   if(!hint.hidden){
     const s=selected(data)
-    html(hint,session?esc(data.label)
+    html(hint,staged?'Карта загружена'+action('cancel','Отменить',undefined,'link')
+      :session?(playing?esc(data.label):data.mapStage==='loading'?'Загружаем карту в GMod':data.mapStage==='entering'?'Подтверждаем вход':esc(data.label))+(data.connect&&!playing&&data.mapStage!=='entering'?action('join-help','Нет подключения?',undefined,'link'):'')
       :!initialized||switching?'Проверяем доступ…'
       :!profile?action('login','Войти через Steam','steam','link')
       :data.problem||!s?action('reload','Проверить доступ','refresh','link')
       :data.config?.maintenance||s.state==='MAINTENANCE'?'На сервере технические работы'
       :s.state==='OFFLINE'?'Сервер не в сети'
+      :ready?action('load-map','Загрузить карту','play','link')+(data.menu?'<span>Из меню GMod</span>':action('prelaunch','Только меню',undefined,'link'))
       :`<span>Нет подтверждённой игры</span>${action('page/games','Расписание','external','link')}`)
   }
   footer()
@@ -80,7 +84,7 @@ async function overview(){
   if(initialized&&data.config&&!data.problem&&!switching&&!data.busy&&!pending&&data.settings.auto_update&&!modal().open){
     const s=selected(data)
     const key=data.settings.consent&&profile&&s
-      ?[profile.steam,s.channel,s.generation||0].join('/')
+      ?[profile.steam,s.channel,s.generation||0,data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/')
       :data.config.updater&&local?.updater?'launcher':''
     if(key&&scheduled!==key){
       scheduled=key
@@ -113,13 +117,14 @@ async function signedIn(p:Profile){
 }
 async function run(operation:string,accepted=false){
   if(data.busy||pending){throw new Error('Дождитесь окончания операции.')}
-  if(operation==='play'){
+  const joining=operation==='play'||operation==='load_map'
+  if(joining){
     const s=playable()
     if(!s||!s.play)throw new Error('Проверьте запись на игру и назначенный сервер.')
-    if(!accepted)intentTarget={server:s.id,event:s.play.event}
+    if(!accepted&&operation==='play')intentTarget={server:s.id,event:s.play.event}
     if(intentTarget?.server!==s.id||intentTarget.event!==s.play.event)throw new Error('Назначение изменилось. Нажмите «Играть» ещё раз.')
   }
-  if(['play','repair','install'].includes(operation)){
+  if(joining||['prelaunch','repair','install'].includes(operation)){
     if(!profile){
       authorizedIntent=operation
       await connect(p=>{void signedIn(p).then(()=>run(operation)).catch(fail)})
@@ -134,10 +139,10 @@ async function run(operation:string,accepted=false){
   pending=true
   if(operation!=='auto')hide()
   try{
-    const msg=await invoke<string>('perform',{operation,target:operation==='play'?intentTarget:null})
+    const msg=await invoke<string>('perform',{operation,target:joining?intentTarget:null})
     if(msg)toast(msg)
     const s=selected(data)
-    if(profile&&s&&['play','repair','install'].includes(operation))scheduled=[profile.steam,s.channel,s.generation||0].join('/')
+    if(profile&&s&&(joining||['prelaunch','repair','install'].includes(operation)))scheduled=[profile.steam,s.channel,s.generation||0,data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/')
   }catch(e){
     if(operation!=='auto'||profile)fail(e)
   }finally{
@@ -173,6 +178,20 @@ async function handle(id:string,node:HTMLElement){
       break
     case 'account':account();break
     case 'play':await run('play');break
+    case 'load-map':{
+      const s=playable()
+      if(!s?.play)return
+      intentTarget={server:s.id,event:s.play.event}
+      confirmAction('Загрузить карту заранее','GMod подключится к выбранному серверу и загрузит карту из GWP. Вы займёте место. После загрузки нажмите «Играть» в игре или лаунчере в течение двух минут. Для этого запуска Workshop отключён.','Загрузить карту','run/load_map')
+      break
+    }
+    case 'enter-map':await invoke('enter_map');await overview();break
+    case 'prelaunch':
+      confirmAction('Быстрый вход','Steam откроет GMod без загрузки подписок Workshop. Дождитесь главного меню и вернитесь в лаунчер. Подключение начнётся только по кнопке «Войти».','Запустить','run/prelaunch')
+      break
+    case 'join-help':
+      if(data.connect&&data.activity==='connecting')show('Вход из меню',`<p>Подтвердите подключение в Steam. Если игра осталась в меню, выполните в консоли GMod</p><pre>connect ${esc(data.connect)}</pre><p>Если допуск истёк, отмените вход и повторите попытку через лаунчер.</p>${action('back','Закрыть',undefined,'lite')}`,'compact')
+      break
     case 'accept':await save({...data.settings,consent:true});hide();await run(authorizedIntent,true);break
     case 'cancel':
       if(inSession())confirmAction('Завершить сессию','Допуск на сервер будет отозван. Garry’s Mod останется открыт.','Завершить','end','danger')
@@ -213,6 +232,7 @@ init(handle,()=>{if(data?.busy)toast('Лаунчер свёрнут до зав�
 const pause=()=>document.body.classList.toggle('sleep',document.hidden||!document.hasFocus())
 document.addEventListener('visibilitychange',pause);window.addEventListener('blur',pause);window.addEventListener('focus',pause)
 async function start(){
+  await listen<string>('release-notes',({payload})=>toast(payload))
   await listen('change',()=>void overview().catch(fail))
   await listen<Progress>('progress',({payload})=>{if(data){data.progress=payload;footer()}})
   const user=invoke<Profile|null>('profile').then(p=>{profile=p;profileButton(profile)}).catch(e=>{profileButton(null);fail(e)})

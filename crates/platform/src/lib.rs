@@ -7,6 +7,7 @@ pub mod identity;
 pub mod install;
 mod metadata;
 pub mod play;
+pub mod standby;
 pub mod steam;
 pub mod uninstall;
 pub const PROTOCOL: u32 = 1;
