@@ -50,7 +50,7 @@ fn public_configuration_rejects_sensitive_or_invalid_json() -> Result<()> {
     let config = public.join("ui.json");
     fs::write(
         &config,
-        br#"{"scale":1.0,"dynamic":[true,1,-1,null],"scheme":"dark"}"#,
+        br#"{"scale":1.0,"dynamic":[true,1,-1,null],"scheme":"dark","key":"W"}"#,
     )?;
     let selection = scan_assets(source.path(), &[])?;
     assert_eq!(selection.excluded.len(), 2);
@@ -59,6 +59,8 @@ fn public_configuration_rejects_sensitive_or_invalid_json() -> Result<()> {
         r#"{"window":[{"access_\u0074oken":"hidden"}]}"#,
         r#"{"name":"ghp_hidden","name":"ok"}"#,
         r#"{"nested":{"clientSecret":"hidden"}}"#,
+        r#"{"signing_seed":"hidden","public_keys":[]}"#,
+        r#"{"bridge":{"Key":"hidden","Server":"game","Origin":"https://example.org"}}"#,
         r#"{"values":["https:\/\/discord.com\/api\/webhooks\/hidden"]}"#,
         r#"{"dsn":"hidden"}"#,
         r#"{"ui":"invalid""#,
@@ -163,6 +165,18 @@ fn encrypted_chunked_map_incremental_repair() -> Result<()> {
     assert_eq!(buf, [42, 23, 48, 42]);
     assert!(v.read("maps/large.bsp", u64::MAX, &mut buf).is_err());
     let out = tempdir()?;
+    let existing = safe_join(out.path(), "maps/large.bsp", true)?;
+    fs::write(&existing, b"previous")?;
+    let mut positions = vec![];
+    let cancelled = v.materialize_with("maps/large.bsp", out.path(), |n| {
+        positions.push(n);
+        anyhow::ensure!(n < BLOCK_SIZE as u64, "cancelled");
+        Ok(())
+    });
+    assert_eq!(cancelled.unwrap_err().to_string(), "cancelled");
+    assert_eq!(positions, [0, BLOCK_SIZE as u64]);
+    assert_eq!(fs::read(&existing)?, b"previous");
+    assert_eq!(fs::read_dir(out.path().join("maps"))?.count(), 1);
     v.materialize("maps/large.bsp", out.path())?;
     assert_eq!(fs::read(out.path().join("maps/large.bsp"))?, raw);
     drop(v);
@@ -283,5 +297,367 @@ fn changed_source_aborts_before_activation() -> Result<()> {
     }
     .pack(snapshot, None);
     assert!(result.is_err());
+    Ok(())
+}
+
+fn module_options() -> Result<Options> {
+    Ok(Options {
+        category: "resources".into(),
+        module: Some(serde_json::from_value(serde_json::json!({
+            "format_version":2, "name":"Core", "description":"", "required":true,
+            "enabled_by_default":true, "dependencies":[], "conflicts":[], "architecture":"any",
+            "builds":[], "directories":["materials/empty"]
+        }))?),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn large_single_module_and_release_asset_limits() -> Result<()> {
+    let m = module_options()?.module.unwrap();
+    let mut entry = Entry {
+        path: "maps/large.bsp".into(),
+        size: MAX_MODULE_BYTES,
+        sha256: digest("map"),
+        slots: vec![0; MAX_MODULE_BYTES.div_ceil(BLOCK_SIZE as u64) as usize],
+    };
+    assert_eq!(MAX_MODULE_BYTES, 1920 << 20);
+    m.validate("map", "resources", std::slice::from_ref(&entry))?;
+    entry.size += 1;
+    entry.slots.push(0);
+    assert!(m.validate("map", "resources", &[entry]).is_err());
+    let mut asset = Asset {
+        size: (2 << 30) - 1,
+        sha256: digest("gwp"),
+        urls: vec![],
+    };
+    asset.validate()?;
+    asset.size += 1;
+    assert!(asset.validate().is_err());
+    Ok(())
+}
+
+#[test]
+fn cancellation_stops_large_file_scan_and_output_hash() -> Result<()> {
+    let root = tempdir()?;
+    let out = tempdir()?;
+    let disk = root.path().join("test.bsp");
+    fs::File::create_new(&disk)?.set_len(BLOCK_SIZE as u64 + 1)?;
+    let src = Source {
+        name: "maps/test.bsp".into(),
+        disk,
+    };
+    let options = Options {
+        compression: 0,
+        ..module_options()?
+    };
+    let cancel = |phase: &str, done: u64, total: u64| {
+        anyhow::ensure!(phase != "scan" || done == total, "cancel scan");
+        Ok(())
+    };
+    let err = inspect(std::slice::from_ref(&src), &options, &cancel).unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "cancel scan");
+    let signer = key();
+    let builder = Builder {
+        options: &options,
+        signer: &signer,
+        secret: None,
+        directory: out.path(),
+        progress: &|phase, done, total| {
+            anyhow::ensure!(
+                phase != "hash" || done == 0 || done == total,
+                "cancel output"
+            );
+            Ok(())
+        },
+    };
+    let err = builder.build(&[src], None).unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "cancel output");
+    assert_eq!(fs::read_dir(out.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn pack_and_rebuild_require_the_inspected_metadata() -> Result<()> {
+    let root = tempdir()?;
+    let out = tempdir()?;
+    let signer = key();
+    let options = module_options()?;
+    let builder = Builder {
+        options: &options,
+        signer: &signer,
+        secret: None,
+        directory: out.path(),
+        progress: &|_, _, _| Ok(()),
+    };
+    let disk = root.path().join("a.vmt");
+    fs::write(&disk, br#"{"signing_seed":"not a public setting"}"#)?;
+    let src = Source {
+        name: "materials/a.vmt".into(),
+        disk,
+    };
+    let files = inspect(&[src], &options, builder.progress)?;
+    let pkg = builder.pack(files.clone(), None)?;
+    let path = out
+        .path()
+        .join(format!("{}.gwp", pkg.parts[0].asset.sha256));
+    let reader = Reader::open(&path, &signer.verifying_key(), None)?;
+    for change in [
+        "lua",
+        "json",
+        "size",
+        "chunks",
+        "hash",
+        "slots",
+        "duplicate",
+    ] {
+        let mut edited = files.clone();
+        match change {
+            "lua" => edited[0].meta.path = "lua/client.lua".into(),
+            "json" => edited[0].meta.path = "cfg/client/ui.json".into(),
+            "size" => edited[0].meta.size -= 1,
+            "chunks" => edited[0].meta.size += BLOCK_SIZE as u64,
+            "hash" => edited[0].meta.sha256 = digest(b"other"),
+            "slots" => edited[0].meta.slots.push(1),
+            _ => edited.push(files[0].clone()),
+        }
+        assert!(builder.pack(edited.clone(), None).is_err(), "{change}");
+        assert!(builder.rebuild(edited, &reader).is_err(), "{change}");
+        assert_eq!(fs::read_dir(out.path())?.count(), 1, "{change}");
+    }
+    reader.verify()?;
+    Ok(())
+}
+
+#[test]
+fn module_catalog_and_layout_are_authenticated() -> Result<()> {
+    let root = tempdir()?;
+    let out = tempdir()?;
+    let signer = key();
+    let files = root.path().join("materials");
+    fs::create_dir(&files)?;
+    let input = files.join("face.vtf");
+    fs::write(&input, [42; 2048])?;
+    let o = module_options()?;
+    let builder = Builder {
+        options: &o,
+        directory: out.path(),
+        signer: &signer,
+        secret: None,
+        progress: &|_, _, _| Ok(()),
+    };
+    for name in [
+        "lua/client.lua",
+        "materials/check.lua",
+        "materials/check.lua/icon.png",
+    ] {
+        assert!(
+            builder
+                .build(
+                    &[Source {
+                        name: name.into(),
+                        disk: input.clone()
+                    }],
+                    None
+                )
+                .is_err()
+        );
+    }
+    let pkg = builder.build(&scan_assets(root.path(), &[])?.sources, None)?;
+    let mut invalid = pkg.clone();
+    invalid.files[0].path = "cfg/client/ui.json".into();
+    for size in [0, (1 << 20) + 1] {
+        invalid.files[0].size = size;
+        assert!(invalid.validate().is_err());
+    }
+    invalid.files[0].size = 1 << 20;
+    invalid.validate()?;
+    let mut invalid = pkg.clone();
+    for dir in [
+        "materials/face.vtf",
+        "materials/face.vtf/sub",
+        "materials/sv_dir",
+        "materials/x.lua",
+        "materials/nul",
+    ] {
+        invalid.module.as_mut().unwrap().directories = vec![dir.into()];
+        assert!(invalid.validate().is_err(), "{dir}");
+    }
+    let mut invalid = pkg.clone();
+    invalid.module.as_mut().unwrap().icon = "data:image/png;base64,AAAA".into();
+    assert!(invalid.validate().is_err());
+    invalid.module.as_mut().unwrap().icon="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into();
+    invalid.validate()?;
+    let mut overlap = snapshot(pkg.clone());
+    let mut extra = pkg.clone();
+    extra.id = "extra".into();
+    extra.files[0].path = "materials/extra.vtf".into();
+    extra.module.as_mut().unwrap().directories = vec![pkg.files[0].path.clone()];
+    overlap.packages.push(extra);
+    assert!(overlap.validate().is_err());
+    let path = out
+        .path()
+        .join(format!("{}.gwp", pkg.parts[0].asset.sha256));
+    let public = signer.verifying_key();
+    let reader = Reader::open(&path, &public, None)?;
+    reader.verify()?;
+    let idx = reader.index();
+    let end = idx
+        .blocks
+        .last()
+        .map(|b| b.offset + u64::from(b.stored))
+        .unwrap();
+    let raw = fs::read(path)?;
+    for mode in ["payload", "file", "compression", "slot", "offset"] {
+        let mut bad = idx.clone();
+        let cat = bad.catalog.as_mut().unwrap();
+        match mode {
+            "payload" => cat.data_sha256 = digest(b"false"),
+            "file" => cat.files[0].sha256 = digest(b"false"),
+            "compression" => cat.compression = Some(0),
+            "slot" => cat.files[0].slots[0] += 1,
+            _ => bad.blocks[0].offset += 1,
+        }
+        let bytes = serde_json::to_vec(&bad)?;
+        let sig = signer.sign_index(&header(false), &bytes)?;
+        let p = out.path().join("mutated.gwp");
+        fs::write(
+            &p,
+            [
+                &raw[..end as usize],
+                &bytes,
+                &(bytes.len() as u32).to_le_bytes(),
+                &sig,
+            ]
+            .concat(),
+        )?;
+        assert!(
+            Reader::open(&p, &public, None)
+                .and_then(|r| r.verify())
+                .is_err(),
+            "{mode}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_module_cannot_extract_private_json() -> Result<()> {
+    let root = tempdir()?;
+    let signer = key();
+    let source = root.path().join("settings.json");
+    fs::write(&source, b"{}")?;
+    let opts = module_options()?;
+    let package = Builder {
+        options: &opts,
+        signer: &signer,
+        secret: None,
+        directory: root.path(),
+        progress: &|_, _, _| Ok(()),
+    }
+    .build(
+        &[Source {
+            name: "cfg/client/ui.json".into(),
+            disk: source,
+        }],
+        None,
+    )?;
+    let path = root
+        .path()
+        .join(format!("{}.gwp", package.parts[0].asset.sha256));
+    let public = signer.verifying_key();
+    let mut idx = Reader::open(&path, &public, None)?.index().clone();
+    let payload = br#"{"nested":{"signing_key":"sensitive"}}"#;
+    let block = &mut idx.blocks[0];
+    block.total = payload.len() as u64;
+    block.size = payload.len() as u32;
+    block.stored = block.size;
+    block.hash = digest(payload);
+    let catalog = idx.catalog.as_mut().unwrap();
+    catalog.data_sha256 = block.hash.clone();
+    catalog.files[0].size = block.total;
+    catalog.files[0].sha256 = block.hash.clone();
+    let raw = serde_json::to_vec(&idx)?;
+    let header = header(false);
+    let sig = signer.sign_index(&header, &raw)?;
+    fs::write(
+        &path,
+        [
+            &header[..],
+            payload,
+            &raw,
+            &(raw.len() as u32).to_le_bytes(),
+            &sig,
+        ]
+        .concat(),
+    )?;
+    let reader = Reader::open(&path, &public, None)?;
+    let err = reader.block(0).unwrap_err();
+    assert!(!err.to_string().contains("sensitive"));
+    let mut visited = false;
+    assert!(
+        reader
+            .verify_with(|_, _| {
+                visited = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!visited);
+    Ok(())
+}
+
+#[test]
+fn edit_reuses_only_unchanged_authenticated_blocks() -> Result<()> {
+    let root = tempdir()?;
+    let out = tempdir()?;
+    let signer = key();
+    let key = Secret::new([2; 32]);
+    let mut o = module_options()?;
+    let disk = root.path().join("demo.bsp");
+    let mut data = vec![11; BLOCK_SIZE + 64];
+    fs::write(&disk, &data)?;
+    let source = Source {
+        name: "maps/demo.bsp".into(),
+        disk,
+    };
+    let build =
+        |o: &Options, source: &Source, secret: &Secret, old: Option<&Reader>| -> Result<Reader> {
+            let b = Builder {
+                options: o,
+                directory: out.path(),
+                signer: &signer,
+                secret: Some(secret),
+                progress: &|_, _, _| Ok(()),
+            };
+            let input = std::slice::from_ref(source);
+            let pkg = match old {
+                Some(r) => b.rebuild(inspect(input, o, b.progress)?, r)?,
+                None => b.build(input, None)?,
+            };
+            let path = out
+                .path()
+                .join(format!("{}.gwp", pkg.parts[0].asset.sha256));
+            let r = Reader::open(&path, &signer.verifying_key(), Some(secret))?;
+            r.verify()?;
+            Ok(r)
+        };
+    let first = build(&o, &source, &key, None)?;
+    assert!(first.index().blocks[0].zstd);
+    data[BLOCK_SIZE] = 7;
+    fs::write(&source.disk, &data)?;
+    o.version += 1;
+    o.module.as_mut().unwrap().description = "Updated".into();
+    let next = build(&o, &source, &key, Some(&first))?;
+    assert_eq!(first.index().blocks[0].nonce, next.index().blocks[0].nonce);
+    assert_ne!(first.index().blocks[1].nonce, next.index().blocks[1].nonce);
+    assert_eq!(next.block(1)?, &data[BLOCK_SIZE..]);
+    o.version += 1;
+    let other = build(&o, &source, &Secret::new([3; 32]), Some(&next))?;
+    assert_ne!(next.index().blocks[0].nonce, other.index().blocks[0].nonce);
+    o.compression = 0;
+    let plain = build(&o, &source, &key, Some(&next))?;
+    assert!(!plain.index().blocks[0].zstd);
+    assert_ne!(next.index().blocks[0].nonce, plain.index().blocks[0].nonce);
     Ok(())
 }

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "apps/launcher/src-tauri", "native/client-runtime/rust"]
+members = ["crates/*", "src-tauri"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 
@@ -11,7 +11,6 @@ rust-version = "1.90"
 anyhow = "1"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
-clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 fs2 = "0.4"
 futures-util = "0.3"

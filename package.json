@@ -1,17 +1,16 @@
 {
   "name": "grailwar-launcher",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.2.0",
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "npm run check && vite build apps/launcher",
-    "launcher": "cd apps/launcher && tauri"
+    "build": "npm run check && vite build",
+    "launcher": "tauri"
   },
   "devDependencies": {
     "@tauri-apps/api": "^2.8.0",
     "@tauri-apps/cli": "^2.8.0",
     "jsdom": "^27.3.0",
-    "playwright-core": "^1.55.0",
     "typescript": "~5.9.2",
     "vite": "^7.1.5"
   }

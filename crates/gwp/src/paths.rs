@@ -69,6 +69,13 @@ pub fn link(m: &fs::Metadata) -> bool {
 }
 /// Walk one directory at a time. Never follow a symlink, junction or other reparse point.
 pub fn safe_join(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
+    safe_destination(root, rel, create, false)
+}
+/// Create an explicit virtual directory without traversing reparse points.
+pub fn safe_directory(root: &Path, rel: &str) -> Result<PathBuf> {
+    safe_destination(root, rel, true, true)
+}
+fn safe_destination(root: &Path, rel: &str, create: bool, directory: bool) -> Result<PathBuf> {
     let path = checked_path(rel)?;
     ensure!(
         !link(&root.symlink_metadata()?) && root.is_dir(),
@@ -81,7 +88,7 @@ pub fn safe_join(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
         match dst.symlink_metadata() {
             Ok(meta) => ensure!(
                 !link(&meta)
-                    && if segments.peek().is_some() {
+                    && if directory || segments.peek().is_some() {
                         meta.is_dir()
                     } else {
                         meta.is_file()
@@ -90,7 +97,7 @@ pub fn safe_join(root: &Path, rel: &str, create: bool) -> Result<PathBuf> {
                 dst.display()
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-                if segments.peek().is_some() {
+                if directory || segments.peek().is_some() {
                     if let Err(e) = fs::create_dir(&dst)
                         && e.kind() != std::io::ErrorKind::AlreadyExists
                     {

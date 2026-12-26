@@ -20,7 +20,7 @@ fn main() -> Result<()> {
         ("raw", b"{\"ui\":\"GrailWar\"}\n".to_vec(), None),
         (
             "protected",
-            b"return 'GrailWar'\n--"
+            b"{\"ui\":\"GrailWar\"}\n"
                 .iter()
                 .copied()
                 .chain(std::iter::repeat_n(b' ', 8192))
@@ -29,17 +29,14 @@ fn main() -> Result<()> {
         ),
     ] {
         let path = if key.is_some() {
-            "grailwar/gamemode/cl_vector.lua"
+            "cfg/client/protected.json"
         } else {
             "cfg/client/ui.json"
         };
         let disk = output.join(format!("{name}.expected"));
         fs::write(&disk, data)?;
         let pkg = Builder {
-            options: &Options {
-                allow_scripts: key.is_some(),
-                ..Options::default()
-            },
+            options: &Options::default(),
             directory: &output,
             signer: &signer,
             secret: key,

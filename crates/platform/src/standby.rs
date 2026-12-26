@@ -14,6 +14,7 @@ struct Binding {
     game: PathBuf,
     steam: PathBuf,
     build: String,
+    branch: String,
     channel: String,
     generation: u64,
 }
@@ -24,6 +25,7 @@ impl Binding {
             game: game.directory.clone(),
             steam: game.steam.clone(),
             build: game.build.clone(),
+            branch: game.branch.clone(),
             channel: server.channel.clone(),
             generation: server.generation,
         }
@@ -51,6 +53,34 @@ fn destination(addr: SocketAddr) -> Result<String> {
     );
     Ok(format!("steam://connect/{addr}"))
 }
+
+#[cfg(windows)]
+async fn launched(game: &Game) -> Result<instance::Process> {
+    loop {
+        if let Some(process) = instance::Process::discover(game)? {
+            return Ok(process);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Bound the wait for the first Runtime signal to the lifetime of the game.
+/// Once Runtime connects, the pipe reports disconnection without polling.
+#[cfg(windows)]
+pub(crate) async fn startup_guard(game: &Game, menu: Option<&Menu>) -> Result<()> {
+    let started;
+    let process = if let Some(menu) = menu {
+        &menu.instance
+    } else {
+        started = launched(game).await?;
+        &started
+    };
+    while process.alive() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    anyhow::bail!("Игра закрылась до входа на сервер.")
+}
+
 impl Menu {
     #[cfg(windows)]
     pub async fn open(
@@ -61,7 +91,7 @@ impl Menu {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         use anyhow::Context;
-        use tokio::time::{Duration, Instant, sleep};
+        use tokio::time::{Duration, timeout};
         ensure!(
             api.logged_in()
                 && server.generation > 0
@@ -69,6 +99,7 @@ impl Menu {
                 && server.channel == installed.manifest.channel,
             "Сначала обновите информацию о выпуске."
         );
+        game.recheck()?;
         ensure!(
             !crate::steam::running()?,
             "Уже открыт Garry’s Mod. Закройте его для предварительного запуска."
@@ -76,26 +107,19 @@ impl Menu {
         ensure!(!cancel.is_cancelled(), "Запуск отменён.");
         std::process::Command::new(&game.steam)
             .args(arguments())
+            .args(game.display.arguments())
             .spawn()
             .context("Не удалось открыть Steam.")?;
-        let until = Instant::now() + Duration::from_secs(90);
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => anyhow::bail!("Ожидание отменено. Если Steam уже открыл GMod, закройте его вручную."),
-                _ = sleep(Duration::from_millis(500)) => {}
-            }
-            if let Some(instance) = instance::Process::discover(game)? {
-                return Ok(Self {
-                    binding: Binding::new(game, api, server),
-                    manifest: installed.envelope_id.clone(),
-                    instance,
-                });
-            }
-            ensure!(
-                Instant::now() < until,
-                "Steam не открыл GMod x64. Проверьте запросы Steam и повторите запуск."
-            );
-        }
+        let instance = tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("Ожидание отменено. Если Steam уже открыл GMod, закройте его вручную."),
+            result = timeout(Duration::from_secs(90), launched(game)) =>
+                result.context("Steam не открыл GMod x64. Проверьте запросы Steam и повторите запуск.")??,
+        };
+        Ok(Self {
+            binding: Binding::new(game, api, server),
+            manifest: installed.envelope_id.clone(),
+            instance,
+        })
     }
     #[cfg(not(windows))]
     pub async fn open(
@@ -121,23 +145,32 @@ impl Menu {
         &self.manifest
     }
     pub(crate) fn validate(&self, game: &Game, api: &Api, server: &Server) -> Result<()> {
+        game.recheck()?;
         ensure!(
             self.binding == Binding::new(game, api, server) && api.logged_in(),
             "Изменился аккаунт, канал или выпуск. Закройте GMod и запустите заново."
         );
-        self.check_process()
+        self.check_process(game)
     }
-    fn check_process(&self) -> Result<()> {
+    fn check_process(&self, _game: &Game) -> Result<()> {
         ensure!(self.alive(), "Предварительно запущенная игра закрыта.");
         #[cfg(windows)]
         ensure!(
-            crate::steam::game_pids()? == [self.instance.pid] && self.alive(),
+            instance::Process::discover(_game)?.is_some_and(|p| p.pid == self.instance.pid)
+                && self.alive(),
             "Запущена другая копия игры. Закройте GMod и повторите."
         );
         Ok(())
     }
-    pub(crate) fn connect(&self, addr: SocketAddr) -> Result<()> {
-        self.check_process()?;
+    pub(crate) fn connect(
+        &self,
+        game: &Game,
+        addr: SocketAddr,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        game.recheck()?;
+        self.check_process(game)?;
+        ensure!(!cancel.is_cancelled(), "Вход отменён.");
         std::process::Command::new(&self.binding.steam)
             .arg(destination(addr)?)
             .spawn()?;
@@ -148,6 +181,7 @@ impl Menu {
 #[cfg(windows)]
 mod instance {
     use super::*;
+    use std::collections::BTreeMap;
     use std::os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -162,6 +196,66 @@ mod instance {
     pub(super) struct Process {
         pub(super) pid: u32,
         handle: OwnedHandle,
+    }
+    // The browser and its renderers are one game only when every process
+    // descends from the same root. Reject other roots and stale parent cycles.
+    fn primary(snapshot: &[(u32, u32)]) -> Option<u32> {
+        let parents: BTreeMap<_, _> = snapshot.iter().copied().collect();
+        if parents.len() != snapshot.len() {
+            return None;
+        }
+        let root = *parents
+            .iter()
+            .find(|(_, parent)| !parents.contains_key(*parent))?
+            .0;
+        for &pid in parents.keys() {
+            let mut current = pid;
+            for _ in 0..parents.len() {
+                if current == root {
+                    break;
+                }
+                current = *parents.get(&current)?;
+            }
+            if current != root {
+                return None;
+            }
+        }
+        Some(root)
+    }
+    // CEF can retire a renderer between the snapshot and OpenProcess. Retry only
+    // if a new snapshot confirms its exit and still has the same unique root.
+    fn check_helpers(
+        root: u32,
+        mut snapshot: Vec<(u32, u32)>,
+        mut same_image: impl FnMut(u32) -> Result<bool>,
+        mut refresh: impl FnMut() -> Result<Vec<(u32, u32)>>,
+    ) -> Result<()> {
+        let mut retries = 2;
+        'scan: loop {
+            for &(child, _) in &snapshot {
+                if child == root {
+                    continue;
+                }
+                match same_image(child) {
+                    Ok(same) => ensure!(same, "Открыта другая копия игры."),
+                    Err(error) => {
+                        if retries == 0 {
+                            return Err(error);
+                        }
+                        let current = refresh()?;
+                        if primary(&current) != Some(root)
+                            || current.iter().any(|&(pid, _)| pid == child)
+                        {
+                            return Err(error);
+                        }
+                        snapshot = current;
+                        retries -= 1;
+                        continue 'scan;
+                    }
+                }
+            }
+            return Ok(());
+        }
     }
     impl Process {
         pub(super) fn alive(&self) -> bool {
@@ -193,11 +287,11 @@ mod instance {
             ))
         }
         pub(super) fn discover(game: &Game) -> Result<Option<Self>> {
-            let pids = crate::steam::game_pids()?;
-            let [pid] = pids.as_slice() else {
+            let snapshot = crate::steam::game_processes()?;
+            let Some(pid) = primary(&snapshot) else {
                 return Ok(None);
             };
-            let (process, image) = Self::image(*pid)?;
+            let (process, image) = Self::image(pid)?;
             if !process.alive()
                 || !image
                     .file_name()
@@ -205,12 +299,75 @@ mod instance {
             {
                 return Ok(None);
             }
+            let expected = game.directory.join("gmod_win64.exe").canonicalize()?;
             ensure!(
-                image.canonicalize()? == game.directory.join("gmod_win64.exe").canonicalize()?,
+                image.canonicalize()? == expected,
                 "Открыта игра из другой библиотеки Steam."
             );
-            Ok(Some(process))
+            check_helpers(
+                pid,
+                snapshot,
+                |child| {
+                    let (_, path) = Self::image(child)?;
+                    Ok(path.canonicalize()? == expected)
+                },
+                crate::steam::game_processes,
+            )?;
+            Ok(process.alive().then_some(process))
         }
+    }
+    #[test]
+    fn same_image_helpers_are_one_game() {
+        assert_eq!(primary(&[]), None);
+        assert_eq!(primary(&[(7, 1)]), Some(7));
+        assert_eq!(primary(&[(5, 7), (7, 1), (12, 7), (4, 12)]), Some(7));
+        assert_eq!(primary(&[(5, 7), (7, 1), (8, 1)]), None);
+        assert_eq!(primary(&[(5, 7), (7, 5)]), None);
+        assert_eq!(primary(&[(7, 1), (4, 5), (5, 4)]), None);
+        assert_eq!(primary(&[(7, 1), (7, 2)]), None);
+    }
+    #[test]
+    fn renderer_exit_requires_a_fresh_unambiguous_tree() -> Result<()> {
+        let initial = vec![(7, 1), (5, 7)];
+        let mut checked = Vec::new();
+        check_helpers(
+            7,
+            initial.clone(),
+            |child| {
+                checked.push(child);
+                ensure!(child != 5, "exited");
+                Ok(child == 9)
+            },
+            || Ok(vec![(7, 1), (9, 7)]),
+        )?;
+        assert_eq!(checked, [5, 9]);
+        for current in [initial.clone(), vec![(8, 1)], vec![(7, 1), (9, 1)], vec![]] {
+            assert!(
+                check_helpers(
+                    7,
+                    initial.clone(),
+                    |_| anyhow::bail!("unreadable"),
+                    || Ok(current.clone()),
+                )
+                .is_err()
+            );
+        }
+        assert!(check_helpers(7, initial, |_| Ok(false), || panic!("foreign image")).is_err());
+        Ok(())
+    }
+    #[test]
+    #[ignore = "read-only check of an already running local x64 GMod"]
+    fn running_installation() -> Result<()> {
+        let game = crate::steam::discover(None)?;
+        let main = Process::discover(&game)?.ok_or_else(|| anyhow::anyhow!("GMod not running"))?;
+        let snapshot = crate::steam::game_processes()?;
+        assert_eq!(primary(&snapshot), Some(main.pid));
+        assert!(main.alive() && crate::steam::running()?);
+        println!(
+            "Running GMod x64: {} processes, one installation",
+            snapshot.len()
+        );
+        Ok(())
     }
     #[test]
     fn current_process_is_not_gmod() -> Result<()> {
@@ -258,17 +415,16 @@ mod tests {
     }
 }
 
-// Used only by the loopback journey. The temporary game directory belongs to the
-// test, and the child is a copy of this test runner waiting for stdin to close.
+// A copy of the test runner in a disposable Steam library holds the handle
+// used by the normal Windows process checks. It only waits for stdin to close.
 #[cfg(all(test, windows))]
 #[test]
-#[ignore = "child process for the isolated client journey"]
+#[ignore = "child of the isolated prepared-menu test"]
 fn menu_fixture() {
     use std::io::Read;
-    if std::env::var_os("GW_STANDBY_FIXTURE").is_none() {
-        return;
+    if std::env::var_os("GW_STANDBY_FIXTURE").is_some() {
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
     }
-    let _ = std::io::stdin().read(&mut [0u8; 1]);
 }
 
 #[cfg(all(test, windows))]
@@ -276,54 +432,71 @@ pub(crate) async fn exercise(
     update: &crate::install::Update<'_>,
     installed: &Installed,
 ) -> Result<()> {
-    use std::process::{Command, Stdio};
+    use std::{
+        fs,
+        process::{Command, Stdio},
+    };
     let game = update.game;
-    ensure!(game.branch == "test" && !crate::steam::running()?);
+    ensure!(game.directory.starts_with(update.root) && !crate::steam::running()?);
     let path = game.directory.join("gmod_win64.exe");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    std::io::copy(
-        &mut std::fs::File::open(std::env::current_exe()?)?,
-        &mut file,
-    )?;
-    drop(file);
+    fs::copy(std::env::current_exe()?, &path)?;
     let mut child = Command::new(&path)
         .args(["--exact", "standby::menu_fixture", "--ignored"])
         .env("GW_STANDBY_FIXTURE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
-    let process = instance::Process::discover(game)?
-        .ok_or_else(|| anyhow::anyhow!("missing menu fixture"))?;
-    ensure!(process.pid == child.id());
-    let menu = Menu {
-        instance: process,
-        binding: Binding::new(game, update.api, update.server),
-        manifest: installed.envelope_id.clone(),
-    };
-    let mut changed = update.server.clone();
-    changed.generation += 1;
-    ensure!(menu.validate(game, update.api, &changed).is_err());
-    let start = std::time::Instant::now();
-    ensure!(update.recheck(&menu).await?.envelope_id == installed.envelope_id);
-    println!(
-        "signed cached preflight in running client {:?}",
-        start.elapsed()
-    );
-    let runtime = game
-        .directory
-        .join("garrysmod/lua/bin/gmcl_grailwar_win64.dll");
-    let original = std::fs::read(&runtime)?;
-    std::fs::write(&runtime, b"damaged")?;
-    ensure!(update.recheck(&menu).await.is_err());
-    ensure!(std::fs::read(&runtime)? == b"damaged");
-    std::fs::write(&runtime, original)?;
+    let result = async {
+        let instance =
+            tokio::time::timeout(std::time::Duration::from_secs(5), launched(game)).await??;
+        ensure!(instance.pid == child.id());
+        let open = Menu {
+            instance,
+            binding: Binding::new(game, update.api, update.server),
+            manifest: installed.envelope_id.clone(),
+        };
+        let mut newer = update.server.clone();
+        newer.generation += 1;
+        ensure!(open.validate(game, update.api, &newer).is_err());
+        let guest = tempfile::tempdir()?;
+        let api = Api::new(guest.path(), "launcher")?;
+        ensure!(open.validate(game, &api, update.server).is_err());
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        ensure!(
+            open.connect(game, "127.0.0.1:27015".parse()?, &cancelled)
+                .unwrap_err()
+                .to_string()
+                == "Вход отменён."
+        );
+        for _ in 0..2 {
+            let current = update.recheck(&open).await?;
+            ensure!(
+                current.envelope_id == installed.envelope_id
+                    && current.components == installed.components
+            );
+        }
+        let runtime = game
+            .directory
+            .join("garrysmod/lua/bin/gmcl_grailwar_win64.dll");
+        let before = fs::read(&runtime)?;
+        fs::write(&runtime, b"damaged")?;
+        ensure!(update.recheck(&open).await.is_err());
+        ensure!(fs::read(&runtime)? == b"damaged");
+        fs::write(&runtime, before)?;
+        update.recheck(&open).await?;
+        Ok::<_, anyhow::Error>(open)
+    }
+    .await;
     drop(child.stdin.take());
-    ensure!(child.wait()?.success() && !menu.alive());
-    ensure!(update.recheck(&menu).await.is_err());
-    drop(menu);
-    std::fs::remove_file(path)?;
+    ensure!(child.wait()?.success());
+    let open = result?;
+    ensure!(!open.alive() && update.recheck(&open).await.is_err());
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        startup_guard(game, Some(&open)),
+    )
+    .await?;
+    ensure!(stopped.is_err(), "lost the original process handle");
     Ok(())
 }

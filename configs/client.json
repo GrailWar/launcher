@@ -1,6 +1,9 @@
 {
   "origin": "https://grailwar.ru",
-  "manifest_keys": [],
-  "updater_key": "",
+  "manifest_keys": [
+    "9e62d60edb701c0624247745e1f2f70e789bcd3402f71eec01717fbef5780c94"
+  ],
+  "package_keys": [],
+  "updater_key": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZDMThFRTIxQTQ5MzI3REMKUldUY0o1T2tJZTRZYkhlVEhGVDZ6WlR4UDl5TDkycDF4S1J6cXlrTjV1a1poZndRVVlLd1dIN2gK",
   "mirrors": []
 }

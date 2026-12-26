@@ -1,6 +1,6 @@
 //! Small shared trust and ticket boundary. No networking or UI runtime inside the game.
 use anyhow::{Context, Result, ensure};
-use gwp::{VerifyingKey, link, public};
+use gwp::{Manifest, VerifyingKey, key_id, link, public};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -17,6 +17,8 @@ pub const TICKET: &str = "launch.bin";
 pub struct Trust {
     pub origin: String,
     pub manifest_keys: Vec<String>,
+    #[serde(default)]
+    pub package_keys: Vec<String>,
     pub updater_key: String,
     pub mirrors: Vec<String>,
 }
@@ -32,8 +34,41 @@ impl Trust {
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')),
             "invalid site origin"
         );
-        c.keys()?;
+        // Validate the entire public configuration during CI and at startup,
+        // even on clients without an installed manifest yet.
+        c.trusted_packagers()?;
         Ok(c)
+    }
+    fn trusted_packagers(&self) -> Result<Vec<VerifyingKey>> {
+        let keys = self
+            .package_keys
+            .iter()
+            .map(|v| public(v))
+            .collect::<Result<Vec<_>>>()?;
+        let server = self.keys()?;
+        ensure!(
+            keys.iter().all(|k| !server.contains(k)),
+            "Ключ упаковщика совпадает с ключом манифеста."
+        );
+        Ok(keys)
+    }
+    pub fn package_keys(&self, manifest: &Manifest) -> Result<Vec<VerifyingKey>> {
+        let mut keys = self.trusted_packagers()?;
+        // Only pre-module packages may use the old shared signer. Check each
+        // catalog before admitting legacy keys, including on the fast path.
+        for p in &manifest.packages {
+            if p.module.is_some() {
+                ensure!(
+                    keys.iter().any(|k| key_id(k.as_bytes()) == p.signing_key),
+                    "Нет доверенного ключа для модуля «{}». Обновите лаунчер.",
+                    p.title
+                );
+            }
+        }
+        if manifest.packages.iter().any(|p| p.module.is_none()) {
+            keys.extend(self.keys()?);
+        }
+        Ok(keys)
     }
     pub fn keys(&self) -> Result<Vec<VerifyingKey>> {
         self.manifest_keys.iter().map(|v| public(v)).collect()
@@ -71,6 +106,9 @@ pub fn product_dir(name: &str) -> Result<PathBuf> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ticket {
+    // Pre-module Runtime versions reject unknown fields, including a null selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modules: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preload_map: bool,
     pub id: String,
@@ -106,7 +144,26 @@ impl Ticket {
                 && self.expires <= n + 360
                 && self.keys.len() <= 64
                 && self.keys.iter().all(|k| gwp::is_hash(k))
-                && !self.addresses.is_empty(),
+                && matches!(
+                    self.channel.as_str(),
+                    "development" | "testing" | "production"
+                )
+                && self.modules.as_ref().is_none_or(|ids| {
+                    (1..=256).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .enumerate()
+                            .all(|(i, id)| gwp::valid_id(id) && !ids[..i].contains(id))
+                })
+                && (1..=8).contains(&self.addresses.len())
+                && self
+                    .addresses
+                    .iter()
+                    .all(|v| v
+                        .parse::<std::net::SocketAddrV4>()
+                        .is_ok_and(|a| a.port() != 0
+                            && !a.ip().is_unspecified()
+                            && !a.ip().is_multicast())),
             "invalid or expired launch ticket"
         );
         Ok(())
@@ -173,9 +230,51 @@ pub fn unseal<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     );
     Ok(serde_json::from_slice(&dpapi(&fs::read(path)?, false)?)?)
 }
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_omits_selection_only_for_legacy_runtime() -> Result<()> {
+        let legacy = serde_json::json!({
+            "id":"ab".repeat(16),"ticket":"12".repeat(32),"channel":"production",
+            "generation":1,"expires":now()+180,"keys":[],"pipe":"34".repeat(32),
+            "manifest":"56".repeat(32),"server":"a","addresses":["127.0.0.1:27015"],"cache_mib":8
+        });
+        let mut ticket: Ticket = serde_json::from_value(legacy.clone())?;
+        ticket.validate()?;
+        assert_eq!(serde_json::to_value(&ticket)?, legacy);
+        ticket.modules = Some(vec!["core".into()]);
+        ticket.validate()?;
+        assert_eq!(
+            serde_json::to_value(&ticket)?["modules"],
+            serde_json::json!(["core"])
+        );
+        ticket.modules = Some(vec![]);
+        assert!(ticket.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn public_configuration_and_key_roles() -> Result<()> {
+        let mut trust = Trust::load()?;
+        let package_key = gwp::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let public: String = package_key
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        trust.manifest_keys.clear();
+        trust.package_keys = vec![public.clone()];
+        assert_eq!(trust.trusted_packagers()?, [package_key]);
+        trust.manifest_keys.push(public);
+        assert!(trust.trusted_packagers().is_err());
+        trust.package_keys = vec!["00".repeat(32)];
+        assert!(trust.trusted_packagers().is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
     #[test]
     fn dpapi_roundtrip() -> Result<()> {
         let d = tempfile::tempdir()?;

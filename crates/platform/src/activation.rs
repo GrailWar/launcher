@@ -2,20 +2,25 @@
 //! A durable intent is written before touching live files. Recovery runs before every operation.
 use crate::{
     graphics::{Selected, allowed_target},
-    identity::random_id,
-    steam::pe64,
+    install::check,
+    steam::{Game, pe64},
 };
 use anyhow::{Context, Result, bail, ensure};
 use gw_session::atomic;
-use gwp::{file_hash, is_hash, link, safe_join};
+use gwp::{is_hash, link, safe_join};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 pub const ADDON: &str = "garrysmod/addons/grailwar_managed";
+const MAX_JOURNAL: usize = 32 * 1024 * 1024;
+const MAX_STATE: usize = 64 * 1024 * 1024;
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Active {
     pub transaction: String,
@@ -24,14 +29,19 @@ pub struct Active {
     pub generation: u64,
     pub components: Selected,
     pub files: BTreeMap<String, String>,
+    /// Old installations recorded file hashes only. Rebuild this index once on upgrade.
+    #[serde(default)]
+    pub modules: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 struct Op {
     target: String,
     was: Option<String>,
     new: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Intent {
     id: String,
     addon: bool,
@@ -44,7 +54,7 @@ pub struct Layout {
     pub base: PathBuf,
     pub root: PathBuf,
 }
-fn directory(parent: &Path, child: &str) -> Result<PathBuf> {
+pub(crate) fn directory(parent: &Path, child: &str) -> Result<PathBuf> {
     let dir = parent.join(child);
     if !dir.exists() {
         fs::create_dir(&dir)?;
@@ -58,14 +68,107 @@ fn directory(parent: &Path, child: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 fn copy_checked(src: &Path, dst: &Path, expected: &str) -> Result<()> {
+    copy_checked_with(src, dst, expected, |_| Ok(()))
+}
+pub(crate) fn copy_checked_with(
+    src: &Path,
+    dst: &Path,
+    expected: &str,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<()> {
+    let m = src.symlink_metadata()?;
     ensure!(
-        !link(&src.symlink_metadata()?) && !dst.exists(),
+        m.is_file() && !link(&m) && !dst.try_exists()?,
         "unsafe copy"
     );
-    fs::copy(src, dst)?;
-    ensure!(file_hash(dst)? == expected, "Копия не прошла проверку.");
-    fs::File::options().write(true).open(dst)?.sync_all()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().context("missing directory")?)?;
+    let mut input = fs::File::open(src)?;
+    let mut done = 0;
+    while done < m.len() {
+        progress(done / 2)?;
+        let n = (m.len() - done).min(gwp::BLOCK_SIZE as u64);
+        let copied = std::io::copy(&mut input.by_ref().take(n), &mut tmp)?;
+        ensure!(copied == n, "Файл изменился во время копирования.");
+        done += copied;
+    }
+    ensure!(
+        input.read(&mut [0])? == 0,
+        "Файл изменился во время копирования."
+    );
+    tmp.as_file().sync_all()?;
+    ensure!(
+        gwp::file_hash_with(tmp.path(), |n| progress((done + n) / 2))? == expected,
+        "Копия не прошла проверку."
+    );
+    tmp.persist_noclobber(dst)?;
     Ok(())
+}
+fn regular_hash(path: &Path) -> Result<Option<String>> {
+    regular_hash_with(path, |_| Ok(()))
+}
+fn regular_hash_with(
+    path: &Path,
+    progress: impl FnMut(u64) -> Result<()>,
+) -> Result<Option<String>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(m) => {
+            ensure!(m.is_file() && !link(&m), "unsafe transaction file");
+            Ok(Some(gwp::file_hash_with(path, progress)?))
+        }
+    }
+}
+fn existing_dir(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+        Ok(m) => {
+            ensure!(m.is_dir() && !link(&m), "unsafe transaction directory");
+            Ok(true)
+        }
+    }
+}
+impl Active {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            meta.is_file() && !link(&meta) && meta.len() <= MAX_STATE as u64,
+            "bad install state"
+        );
+        let state: Self = serde_json::from_slice(&fs::read(path)?)?;
+        state.validate()?;
+        Ok(state)
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            is_hash(&self.transaction)
+                && is_hash(&self.manifest)
+                && self.generation > 0
+                && matches!(
+                    self.channel.as_str(),
+                    "production" | "testing" | "development"
+                )
+                && self.modules.len() <= 256
+                && self
+                    .modules
+                    .iter()
+                    .all(|(id, hash)| gwp::valid_id(id) && is_hash(hash))
+                && self.files.iter().all(|(p, hash)| gwp::asset_allowed(p)
+                    && gwp::checked_path(p).is_ok_and(|normalized| normalized == *p)
+                    && is_hash(hash))
+                && self.components.iter().all(|(p, c)| allowed_target(p)
+                    && p == &c.target
+                    && is_hash(&c.asset.sha256)
+                    && c.original.as_deref().is_none_or(is_hash)),
+            "invalid install state"
+        );
+        Ok(())
+    }
 }
 impl Layout {
     // A running client must never trigger recovery, directory creation or swaps.
@@ -126,33 +229,23 @@ impl Layout {
         self.root.join("objects")
     }
     pub fn current(&self) -> Result<Active> {
-        let f = self.base.join("active.json");
-        if !f.exists() {
-            return Ok(Active::default());
-        }
-        let meta = f.symlink_metadata()?;
-        ensure!(
-            meta.is_file() && !link(&meta) && meta.len() < 64 * 1024 * 1024,
-            "bad install state"
-        );
-        let v: Active = serde_json::from_slice(&fs::read(f)?)?;
-        ensure!(
-            is_hash(&v.transaction)
-                && is_hash(&v.manifest)
-                && v.components.iter().all(|(p, c)| allowed_target(p)
-                    && p == &c.target
-                    && is_hash(&c.asset.sha256)
-                    && c.original.as_deref().is_none_or(is_hash)),
-            "invalid install state"
-        );
-        Ok(v)
+        Active::read(&self.base.join("active.json"))
     }
-    fn transaction(&self, id: &str) -> Result<PathBuf> {
+    /// Reserve a random transaction ID exclusively. Before the journal exists,
+    /// all failures, including cancellation, discard only this staging tree.
+    fn transaction(&self, id: &str) -> Result<TempDir> {
         ensure!(is_hash(id), "invalid transaction");
-        directory(&self.base.join("transactions"), id)
+        let parent = self.base.join("transactions");
+        ensure!(existing_dir(&parent)?, "unsafe transaction directory");
+        Ok(tempfile::Builder::new()
+            .prefix(id)
+            .rand_bytes(0)
+            .tempdir_in(parent)?)
     }
-    pub fn stage(&self, id: &str) -> Result<PathBuf> {
-        directory(&self.transaction(id)?, "addon")
+    pub fn stage(&self, id: &str) -> Result<(TempDir, PathBuf)> {
+        let tx = self.transaction(id)?;
+        let addon = directory(tx.path(), "addon")?;
+        Ok((tx, addon))
     }
     pub fn check_unknown(&self, active: &Active) -> Result<()> {
         let dir = self.addon();
@@ -186,46 +279,105 @@ impl Layout {
     }
     pub fn recover(&self) -> Result<()> {
         let pending = self.base.join("pending.json");
-        if !pending.exists() {
+        if !pending.try_exists()? {
             return Ok(());
         }
+        let meta = pending.symlink_metadata()?;
         ensure!(
-            !link(&pending.symlink_metadata()?) && pending.metadata()?.len() < 1024 * 1024,
+            meta.is_file() && !link(&meta) && meta.len() <= MAX_JOURNAL as u64,
             "unsafe journal"
         );
         let tx: Intent = serde_json::from_slice(&fs::read(&pending)?)?;
+        ensure!(is_hash(&tx.id), "invalid transaction");
         if self.current()?.transaction != tx.id {
-            let dir = self.transaction(&tx.id)?;
+            let dir = self.base.join("transactions").join(&tx.id);
+            ensure!(existing_dir(&dir)?, "Отсутствует каталог восстановления.");
+            // Validate every backup before moving a single live file. A missing
+            // old-N is safe only before the swap or after a completed rollback.
+            let mut rollback = Vec::new();
+            let mut targets = BTreeSet::new();
             for (n, op) in tx.ops.iter().enumerate().rev() {
-                ensure!(allowed_target(&op.target), "unsafe rollback");
+                ensure!(
+                    allowed_target(&op.target)
+                        && targets.insert(&op.target)
+                        && op.was.as_deref().is_none_or(is_hash)
+                        && op.new.as_deref().is_none_or(is_hash)
+                        && op.was != op.new,
+                    "unsafe rollback"
+                );
                 let saved = dir.join(format!("old-{n}"));
                 let target = safe_join(&self.game, &op.target, true)?;
-                if saved.exists() || op.was.is_none() {
-                    if target.exists() {
-                        ensure!(
-                            Some(file_hash(&target)?) == op.new,
-                            "Состав игры изменился вне лаунчера."
-                        );
-                        fs::rename(&target, dir.join(format!("unused-{n}")))?;
-                    }
-                    if saved.exists() {
-                        ensure!(
-                            !link(&saved.symlink_metadata()?) && Some(file_hash(&saved)?) == op.was,
-                            "Повреждён резервный файл."
-                        );
-                        fs::rename(saved, target)?;
-                    }
+                let live = regular_hash(&target)?;
+                if live == op.was {
+                    continue;
                 }
+                ensure!(
+                    live.is_none() || live == op.new,
+                    "Состав игры изменился вне лаунчера."
+                );
+                let backup = regular_hash(&saved)?;
+                if let Some(hash) = &op.was {
+                    if backup.is_none() {
+                        // The content-addressed stock copy is independent of the swap journal.
+                        let stock = safe_join(&self.base.join("stock"), hash, false)
+                            .context("Отсутствует резервная копия. Журнал сохранён.")?;
+                        copy_checked(&stock, &saved, hash)?;
+                    } else {
+                        ensure!(
+                            backup == op.was,
+                            "Повреждён резервный файл. Журнал сохранён."
+                        );
+                    }
+                } else {
+                    ensure!(backup.is_none(), "unexpected transaction backup");
+                }
+                let unused = dir.join(format!("unused-{n}"));
+                ensure!(
+                    live.is_none() || !unused.try_exists()?,
+                    "ambiguous transaction"
+                );
+                rollback.push((target, live, unused, op.was.as_ref().map(|_| saved)));
             }
             let saved = dir.join("old-addon");
             let live = self.addon();
-            if tx.addon && (saved.exists() || !tx.old_addon) {
-                if live.exists() {
-                    ensure!(!link(&live.symlink_metadata()?), "unsafe addon");
-                    fs::rename(&live, dir.join("unused-addon"))?;
+            let unused = dir.join("unused-addon");
+            let restore_addon = tx.addon && existing_dir(&saved)?;
+            let move_addon = tx.addon && (restore_addon || !tx.old_addon) && existing_dir(&live)?;
+            if tx.addon {
+                ensure!(!restore_addon || tx.old_addon, "unexpected addon backup");
+                if tx.old_addon && !restore_addon {
+                    ensure!(
+                        existing_dir(&live)?
+                            && (existing_dir(&dir.join("addon"))? || existing_dir(&unused)?),
+                        "Отсутствует резервная копия ресурсов. Журнал сохранён."
+                    );
                 }
-                if saved.exists() {
-                    ensure!(!link(&saved.symlink_metadata()?), "unsafe backup");
+                ensure!(
+                    !move_addon || (!existing_dir(&unused)? && !existing_dir(&dir.join("addon"))?),
+                    "Состав ресурсов изменился вне лаунчера."
+                );
+            }
+            for (target, expected, unused, saved) in rollback {
+                // Preflighting a large set of backups can take time. A Steam
+                // update that completed in the meantime owns the new bytes.
+                ensure!(
+                    regular_hash(&target)? == expected,
+                    "Состав игры изменился во время восстановления."
+                );
+                ensure!(!crate::steam::running()?, "Дождитесь закрытия игры.");
+                if expected.is_some() {
+                    fs::rename(&target, unused)?;
+                }
+                if let Some(saved) = saved {
+                    fs::rename(saved, target)?;
+                }
+            }
+            if tx.addon {
+                ensure!(!crate::steam::running()?, "Дождитесь закрытия игры.");
+                if move_addon {
+                    fs::rename(&live, unused)?;
+                }
+                if restore_addon {
                     fs::rename(saved, live)?;
                 }
             }
@@ -233,22 +385,23 @@ impl Layout {
         fs::remove_file(pending)?;
         Ok(())
     }
-    fn component_ops(&self, dir: &Path, old: &Active, desired: &Selected) -> Result<Vec<Op>> {
+    fn component_ops(
+        &self,
+        dir: &Path,
+        old: &Selected,
+        desired: &Selected,
+        restoring: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<Op>, BTreeSet<String>)> {
         let mut ops = vec![];
-        for path in old
-            .components
-            .keys()
-            .chain(desired.keys())
-            .collect::<BTreeSet<_>>()
-        {
+        let mut stock = BTreeSet::new();
+        let checkpoint = |_| check(cancel);
+        for path in old.keys().chain(desired.keys()).collect::<BTreeSet<_>>() {
+            check(cancel)?;
             ensure!(allowed_target(path), "Недопустимый компонент.");
             let dest = safe_join(&self.game, path, true)?;
-            let was = if dest.exists() {
-                Some(file_hash(&dest)?)
-            } else {
-                None
-            };
-            let before = old.components.get(path);
+            let was = regular_hash_with(&dest, checkpoint)?;
+            let before = old.get(path);
             let after = desired.get(path);
             if let Some(c) = after {
                 c.asset.validate()?;
@@ -269,15 +422,24 @@ impl Layout {
                 }
                 if let Some(hash) = &c.original {
                     let backup = safe_join(&self.base.join("stock"), hash, true)?;
-                    if !backup.exists() {
+                    if !backup.try_exists()? {
                         ensure!(
                             was.as_ref() == Some(hash),
                             "Не найдена резервная копия {path}."
                         );
-                        copy_checked(&dest, &backup, hash)?;
+                        // Keep new backups inside the transaction until all
+                        // files pass preflight, including the final BuildID check.
+                        if stock.insert(hash.clone()) {
+                            copy_checked_with(
+                                &dest,
+                                &dir.join(format!("stock-{hash}")),
+                                hash,
+                                checkpoint,
+                            )?;
+                        }
                     } else {
                         ensure!(
-                            file_hash(&backup)? == *hash,
+                            gwp::file_hash_with(&backup, checkpoint)? == *hash,
                             "Повреждена резервная копия {path}."
                         );
                     }
@@ -289,6 +451,12 @@ impl Layout {
             if new == was {
                 continue;
             }
+            if restoring && let Some(live) = &was {
+                ensure!(
+                    before.is_some_and(|c| c.asset.sha256 == *live),
+                    "Состав игры изменился во время восстановления."
+                );
+            }
             if let Some(ref hash) = new {
                 let src = if after.is_some() {
                     safe_join(&self.objects(), &format!("{hash}.bin"), false)?
@@ -296,9 +464,14 @@ impl Layout {
                     safe_join(&self.base.join("stock"), hash, false)?
                 };
                 if path.ends_with(".dll") {
-                    ensure!(pe64(&src)?, "Неверный формат DLL {path}")
+                    ensure!(pe64(&src, true)?, "Неверный формат DLL {path}")
                 }
-                copy_checked(&src, &dir.join(format!("new-{}", ops.len())), hash)?;
+                copy_checked_with(
+                    &src,
+                    &dir.join(format!("new-{}", ops.len())),
+                    hash,
+                    checkpoint,
+                )?;
             }
             if let Some(previous) = before
                 && was.is_some()
@@ -309,8 +482,9 @@ impl Layout {
                 let rescue = directory(&self.base, "recovered")?;
                 let hash = was.as_deref().unwrap();
                 let copy = rescue.join(hash);
-                if !copy.exists() {
-                    copy_checked(&dest, &copy, hash)?;
+                match regular_hash_with(&copy, checkpoint)? {
+                    None => copy_checked_with(&dest, &copy, hash, checkpoint)?,
+                    Some(found) => ensure!(found == hash, "Повреждена сохранённая копия файла."),
                 }
             }
             ops.push(Op {
@@ -319,27 +493,104 @@ impl Layout {
                 new,
             });
         }
-        Ok(ops)
+        Ok((ops, stock))
     }
-    pub fn commit(&self, old: &Active, next: &Active, addon: bool) -> Result<()> {
-        let dir = self.transaction(&next.transaction)?;
+    pub fn commit(
+        &self,
+        old: &Active,
+        next: &Active,
+        staged: Option<TempDir>,
+        cancel: &CancellationToken,
+        game: Option<&Game>,
+    ) -> Result<()> {
+        self.commit_files(old, next, staged, None, cancel, game)
+    }
+    /// Keep the signed file list until detach has also cleaned the addon and stock.
+    /// A retry can then distinguish restored originals from files replaced by Steam.
+    pub(crate) fn restore_components(&self, active: &Active, owned: &Selected) -> Result<()> {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let mut receipt = active.clone();
+        receipt.transaction = crate::identity::random_id();
+        self.commit_files(
+            active,
+            &receipt,
+            None,
+            Some(owned),
+            &CancellationToken::new(),
+            None,
+        )
+    }
+    fn commit_files(
+        &self,
+        old: &Active,
+        next: &Active,
+        staged: Option<TempDir>,
+        restore: Option<&Selected>,
+        cancel: &CancellationToken,
+        game: Option<&Game>,
+    ) -> Result<()> {
+        check(cancel)?;
+        next.validate()?;
+        ensure!(
+            old.transaction != next.transaction && self.current()?.transaction == old.transaction,
+            "Установка изменилась во время подготовки."
+        );
+        let pending = self.base.join("pending.json");
+        ensure!(!pending.try_exists()?, "Есть незаконченная установка.");
+        let addon = staged.is_some();
+        let staging = match staged {
+            Some(tx) => tx,
+            None => self.transaction(&next.transaction)?,
+        };
+        let dir = self.base.join("transactions").join(&next.transaction);
+        ensure!(
+            staging.path() == dir && existing_dir(&dir)?,
+            "invalid staging directory"
+        );
+        let empty = Selected::new();
+        let (before, desired) = match restore {
+            Some(owned) => (owned, &empty),
+            None => (&old.components, &next.components),
+        };
+        let (ops, stock) = self.component_ops(&dir, before, desired, restore.is_some(), cancel)?;
         let tx = Intent {
             id: next.transaction.clone(),
             addon,
-            old_addon: self.addon().exists(),
-            ops: self.component_ops(&dir, old, &next.components)?,
+            old_addon: existing_dir(&self.addon())?,
+            ops,
         };
         if addon {
-            ensure!(dir.join("addon").is_dir(), "Нет подготовленного аддона.")
+            self.check_unknown(old)?;
+            ensure!(
+                existing_dir(&dir.join("addon"))?,
+                "Нет подготовленного аддона."
+            )
         }
-        let pending = self.base.join("pending.json");
-        ensure!(!pending.exists(), "Есть незаконченная установка.");
-        if !old.manifest.is_empty() {
-            atomic(&self.base.join("previous.json"), &serde_json::to_vec(old)?)?;
+        let journal = serde_json::to_vec(&tx)?;
+        let state = serde_json::to_vec(next)?;
+        ensure!(
+            journal.len() <= MAX_JOURNAL && state.len() <= MAX_STATE,
+            "Слишком много файлов для установки."
+        );
+        // A Steam update can finish while large components and stock backups are staged.
+        if let Some(game) = game {
+            game.recheck()?;
         }
-        atomic(&pending, &serde_json::to_vec(&tx)?)?;
+        ensure!(!crate::steam::running()?, "Игра уже запущена.");
+        check(cancel)?;
+        atomic(&pending, &journal)?;
+        // From here on only commit or recovery may remove the transaction.
+        let _ = staging.keep();
         let apply = (|| -> Result<()> {
+            for hash in stock {
+                let path = safe_join(&self.base.join("stock"), &hash, true)?;
+                let tmp = tempfile::TempPath::try_from_path(dir.join(format!("stock-{hash}")))?;
+                tmp.persist_noclobber(path)?;
+            }
             if addon {
+                ensure!(!crate::steam::running()?, "Игра уже запущена.");
                 if tx.old_addon {
                     fs::rename(self.addon(), dir.join("old-addon"))?;
                 }
@@ -347,6 +598,11 @@ impl Layout {
             }
             for (n, op) in tx.ops.iter().enumerate() {
                 let file = safe_join(&self.game, &op.target, true)?;
+                ensure!(
+                    regular_hash(&file)? == op.was,
+                    "Состав игры изменился во время подготовки."
+                );
+                ensure!(!crate::steam::running()?, "Игра уже запущена.");
                 if op.was.is_some() {
                     fs::rename(&file, dir.join(format!("old-{n}")))?
                 }
@@ -354,7 +610,7 @@ impl Layout {
                     fs::rename(dir.join(format!("new-{n}")), file)?
                 }
             }
-            atomic(&self.base.join("active.json"), &serde_json::to_vec(next)?)?;
+            atomic(&self.base.join("active.json"), &state)?;
             Ok(())
         })();
         if let Err(e) = apply {
@@ -364,34 +620,20 @@ impl Layout {
         fs::remove_file(pending)?;
         Ok(())
     }
-    pub fn disable_optional(&self) -> Result<()> {
-        let old = self.current()?;
-        let mut next = old.clone();
-        next.components.retain(|p, _| p.starts_with("garrysmod/"));
-        if old.components.len() != next.components.len() {
-            next.transaction = random_id();
-            self.commit(&old, &next, false)?;
-        }
-        Ok(())
-    }
-
     // Only discard staging trees with generated IDs after a successful commit. Stock originals and
     // recovered user modifications are never included in cache reclamation.
-    pub fn tidy(&self, keep: &str) -> Result<()> {
+    pub fn tidy(&self) -> Result<()> {
         ensure!(
-            !self.base.join("pending.json").exists(),
+            !self.base.join("pending.json").try_exists()?,
             "pending transaction"
         );
         let parent = self.base.join("transactions");
+        ensure!(existing_dir(&parent)?, "unsafe transaction directory");
         for e in fs::read_dir(&parent)? {
             let d = e?;
             let key = d.file_name();
             let id = key.to_string_lossy();
-            if is_hash(&id)
-                && id != keep
-                && d.file_type()?.is_dir()
-                && !link(&d.path().symlink_metadata()?)
-            {
+            if is_hash(&id) && d.file_type()?.is_dir() && !link(&d.path().symlink_metadata()?) {
                 let root = d.path();
                 for node in walkdir::WalkDir::new(&root)
                     .follow_links(false)

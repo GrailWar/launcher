@@ -1,29 +1,106 @@
-name: Build GrailWar Launcher
+name: GrailWar Launcher
 on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['gw-launcher-v*']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: launcher-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
-  launcher:
+  verify:
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: '26.15.1'
+          node-version: '24'
           package-manager-cache: false
-      - name: Select Rust
-        run: rustup toolchain install 1.100.1 --profile minimal --no-self-update && rustup override set 1.100.1
-      - name: Build and verify the public Windows client
+      - name: Check tag and public source boundary
+        shell: pwsh
+        run: |
+          node scripts/check-public.mjs
+          if ($LASTEXITCODE) { throw 'Public boundary failed' }
+          $v=(Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri=(Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $rust=(cargo metadata --locked --format-version=1 --no-deps | ConvertFrom-Json).packages | Where-Object name -eq grailwar-launcher
+          $lock=Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($v -cnotmatch '^(0|[1-9]\d{0,5})(\.(0|[1-9]\d{0,5})){2}$' -or $v -cne $tauri -or $v -cne $rust.version -or $v -cne $lock.version -or $v -cne $lock.packages[''].version) { throw 'Version mismatch' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "gw-launcher-v$v") { throw 'Tag mismatch' }
+      - name: Build and test
         run: ./scripts/build.ps1
-      - name: Check NSIS installation, upgrade and removal on this temporary worker
+      - name: Check NSIS upgrade and uninstall
         run: ./scripts/test-windows-install.ps1
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+
+  release:
+    needs: verify
+    if: github.repository == 'GrailWar/launcher' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/gw-launcher-v')
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    environment: production
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          name: GrailWar-Launcher-local
-          path: out/windows/local/*-setup.exe
-          if-no-files-found: error
-          retention-days: 7
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - name: Build production installer without signing credentials
+        run: ./scripts/build.ps1 -Distribution -SkipNpm -SkipTests
+      - name: Sign versioned Tauri update
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) {throw 'Missing production signing key'}
+          $v=$env:GITHUB_REF_NAME.Substring('gw-launcher-v'.Length)
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version $v "out/windows/release/GrailWar-Launcher-$v-x64-setup.exe"
+          if ($LASTEXITCODE) {throw 'Tauri signing failed'}
+      - name: Authenticate installer and signed version with the embedded public key
+        env:
+          GW_REQUIRE_TRUST: '1'
+        run: |
+          $v=$env:GITHUB_REF_NAME.Substring('gw-launcher-v'.Length)
+          cargo run --locked -p gw-session --example verify-update -- "out/windows/release/GrailWar-Launcher-$v-x64-setup.exe"
+      - name: Verify assets before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $tag=$env:GITHUB_REF_NAME
+          $v=$tag.Substring('gw-launcher-v'.Length)
+          $name="GrailWar-Launcher-$v-x64-setup.exe"
+          $dir='out/windows/release'
+          $signature=(Get-Content -LiteralPath "$dir/$name.sig" -Raw).Trim()
+          $url="https://github.com/GrailWar/launcher/releases/download/$tag/$name"
+          $sha=(Get-FileHash "$dir/$name").Hash.ToLowerInvariant()
+          $update=@{version=$v;pub_date=[DateTime]::UtcNow.ToString('o');notes="GrailWar Launcher $v";sha256=$sha;source_commit=(git rev-parse HEAD);platforms=@{'windows-x86_64'=@{url=$url;signature=$signature}}}
+          $update | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM "$dir/latest.json"
+          gh release create $tag "$dir/$name" "$dir/$name.sig" "$dir/latest.json" --verify-tag --draft --title "GrailWar Launcher $v" --notes "Source $($update.source_commit)"
+          if ($LASTEXITCODE) { throw 'Cannot create a new draft' }
+          foreach ($delay in 1,2,4,8) {
+            Start-Sleep -Seconds $delay
+            $release=gh release view $tag --json assets,isDraft,tagName | ConvertFrom-Json
+            if ($LASTEXITCODE -or !$release.isDraft -or $release.tagName -cne $tag -or $release.assets.Count -ne 3) {throw 'Unexpected release'}
+            $valid=$true
+            foreach ($file in $name,"$name.sig",'latest.json') {
+              $asset=$release.assets | Where-Object name -ceq $file
+              $hash=(Get-FileHash "$dir/$file").Hash.ToLowerInvariant()
+              if (!$asset -or $asset.state -ne 'uploaded' -or $asset.size -ne (Get-Item "$dir/$file").Length -or $asset.digest -cne "sha256:$hash") {$valid=$false}
+            }
+            if ($valid) {break}
+          }
+          if (!$valid) {throw 'GitHub did not confirm asset hashes'}
+          gh release edit $tag --draft=false --latest
+          if ($LASTEXITCODE) {throw 'Could not publish verified draft'}

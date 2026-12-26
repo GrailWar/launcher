@@ -1,10 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod actions;
-#[path = "../../../shared/updater.rs"]
-mod updater;
-#[path = "../../../shared/desktop.rs"]
 mod desktop;
 mod model;
+mod updater;
 
 use desktop::Account;
 use model::Hub;
@@ -12,8 +10,8 @@ use std::sync::Arc;
 use tauri::Manager;
 
 fn main() {
-    use gw_platform::uninstall::{self, Product};
-    uninstall::run_if_requested(Product::Launcher);
+    use gw_platform::uninstall;
+    uninstall::run_if_requested();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             desktop::focus(app)
@@ -22,10 +20,17 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            let root = Product::Launcher.root()?;
+            let root = gw_session::data_dir()?;
             app.manage(uninstall::app_guard(&root)?);
             let account = Account::new(&root, "launcher")?;
             let (hub, view, status) = Hub::create(root)?;
+            if gw_platform::engine::needs_recovery(&hub.root) {
+                actions::watch_game(
+                    app.handle().clone(),
+                    hub.clone(),
+                    gw_session::Trust::load()?,
+                );
+            }
             app.manage(account);
             app.manage(hub.clone());
             tauri::async_runtime::spawn(gw_presence::run(view, status));
@@ -38,7 +43,9 @@ fn main() {
                 let Some(hub) = window.try_state::<Arc<Hub>>() else {
                     return;
                 };
-                if hub.cancel.lock().is_some() {
+                if hub.cancel.lock().is_some()
+                    || hub.watching.load(std::sync::atomic::Ordering::Acquire)
+                {
                     // A running app is the single Discord and admission owner.
                     api.prevent_close();
                     let _ = window.minimize();
@@ -67,6 +74,7 @@ fn main() {
             model::overview,
             model::refresh,
             model::save,
+            model::modules,
             model::choose_steam,
             model::diagnostics,
             model::report,

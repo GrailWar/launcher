@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
-use gwp::{Asset, file_hash, link};
+use gwp::{Asset, file_hash_with, link};
 use parking_lot::Mutex;
 use reqwest::{
     Client, StatusCode,
@@ -126,8 +126,6 @@ impl Downloader {
         ensure!(!link(&root.symlink_metadata()?), "unsafe cache");
         let hosts = mirrors.to_vec();
         let client = Client::builder();
-        #[cfg(test)]
-        let client = crate::loopback::loopback_tls!(client);
         let client = client
             .user_agent(concat!("GrailWar/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -228,7 +226,14 @@ impl Downloader {
             match self.transfer(a, &url, &tmp, &meter, &mut retry).await {
                 Ok(()) => {
                     let file = tmp.clone();
-                    let actual = tokio::task::spawn_blocking(move || file_hash(file)).await??;
+                    let cancel = self.cancel.clone();
+                    let actual = tokio::task::spawn_blocking(move || {
+                        file_hash_with(file, |_| {
+                            ensure!(!cancel.is_cancelled(), "Загрузка приостановлена.");
+                            Ok(())
+                        })
+                    })
+                    .await??;
                     if actual == a.sha256 {
                         fs::rename(&tmp, &dest).await?;
                         meter
@@ -247,7 +252,10 @@ impl Downloader {
                 sleep(retry).await
             }
         }
-        bail!("Не удалось получить {}… {problem}", &a.sha256[..12])
+        if matches!(problem.as_str(), "HTTP 404" | "HTTP 410") {
+            bail!("Игровые ресурсы временно недоступны. Повторите загрузку позже.");
+        }
+        bail!("Не удалось загрузить игровые ресурсы. {problem}")
     }
     async fn transfer(
         &self,

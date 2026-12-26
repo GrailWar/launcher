@@ -1,36 +1,17 @@
 //! Uninstaller entry point. Never accepts a path from the command line or
-//! reads Publisher input directories. Each product owns a separate data root.
+//! follows paths outside the managed profile or the recorded Steam installation.
 use crate::{activation::Layout, api::Api, identity::random_id, install, steam};
 use anyhow::{Context, Result, ensure};
 use gw_session::{TICKET, Trust, seal, unseal};
-use gwp::{Envelope, digest, is_hash, link, safe_join};
+use gwp::{is_hash, link, safe_join};
 use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
-const RECEIPT: &str = "installations.bin";
+pub const RECEIPT: &str = "installations.bin";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Product {
-    Launcher,
-    Publisher,
-}
-impl Product {
-    pub fn root(self) -> Result<PathBuf> {
-        gw_session::product_dir(match self {
-            Self::Launcher => "Client",
-            Self::Publisher => "Publisher",
-        })
-    }
-    fn scope(self) -> &'static str {
-        match self {
-            Self::Launcher => "launcher",
-            Self::Publisher => "publisher",
-        }
-    }
-}
 /// Held by the app process, distinct from the shorter update transaction lock.
 pub fn app_guard(root: &Path) -> Result<fs::File> {
     let p = safe_join(root, "app.lock", true)?;
@@ -167,48 +148,27 @@ fn named_files(path: &Path, allowed: impl Fn(&str) -> bool) -> Result<()> {
     }
     empty(path)
 }
-fn clear_cache(root: &Path, product: Product) -> Result<()> {
+fn clear_cache(root: &Path) -> Result<()> {
     let object = |name: &str| {
         name.split_once('.').is_some_and(|(key, ext)| {
             is_hash(key) && matches!(ext, "bin" | "gwp" | "bin.partial" | "gwp.partial")
         })
     };
-    match product {
-        Product::Publisher => {
-            let builds = root.join("builds");
-            if managed_dir(&builds)? {
-                for entry in fs::read_dir(&builds)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_dir()
-                        && entry.file_name().to_str().is_some_and(is_hash)
-                    {
-                        named_files(&entry.path(), |n| {
-                            object(n)
-                                || matches!(n, "worker.lock" | "prepared.json" | "intent.sha256")
-                        })?;
-                    }
-                }
-                empty(&builds)?;
-            }
-            remove_owned(&root.join("queue.json"))?;
-        }
-        Product::Launcher => {
-            named_files(&root.join("objects"), object)?;
-            named_files(&root.join("releases"), |n| {
-                n.strip_suffix(".json").is_some_and(is_hash)
-            })?;
-            for file in [
-                "settings.json",
-                "steam.json",
-                "device.bin",
-                "installation.sqlite",
-                "installation.sqlite-wal",
-                "installation.sqlite-shm",
-                "installation.sqlite-journal",
-            ] {
-                remove_owned(&root.join(file))?
-            }
-        }
+    named_files(&root.join("objects"), object)?;
+    named_files(&root.join("releases"), |n| {
+        n.strip_suffix(".json").is_some_and(is_hash)
+    })?;
+    for file in [
+        "settings.json",
+        "join-times.json",
+        "steam.json",
+        "device.bin",
+        "installation.sqlite",
+        "installation.sqlite-wal",
+        "installation.sqlite-shm",
+        "installation.sqlite-journal",
+    ] {
+        remove_owned(&root.join(file))?
     }
     Ok(())
 }
@@ -220,26 +180,7 @@ fn detach(layout: &Layout, trust: &Trust) -> Result<()> {
     if old.manifest.is_empty() {
         return Ok(());
     }
-    let path = safe_join(
-        &layout.root.join("releases"),
-        &format!("{}.json", old.manifest),
-        false,
-    )?;
-    ensure!(
-        path.metadata()?.len() <= 2 * gwp::MAX_MANIFEST as u64,
-        "manifest too large"
-    );
-    let raw = fs::read(path)?;
-    ensure!(digest(&raw) == old.manifest, "invalid local release");
-    let manifest = serde_json::from_slice::<Envelope>(&raw)?.verify(
-        &trust.keys()?,
-        &old.channel,
-        old.generation,
-    )?;
-    ensure!(
-        manifest.generation == old.generation,
-        "invalid installed generation"
-    );
+    let manifest = install::installed_release(&layout.root, &old, trust)?;
     let resolved = manifest.resolved();
     for (name, hash) in &old.files {
         ensure!(
@@ -250,27 +191,47 @@ fn detach(layout: &Layout, trust: &Trust) -> Result<()> {
             "untrusted installed file"
         );
     }
-    let mut previous = old.clone();
-    let mut protected_backups = Vec::new();
+    let mut owned = old.components.clone();
+    let mut protected_backups = std::collections::BTreeSet::new();
     for (name, file) in &old.components {
         ensure!(
             manifest
                 .components
                 .iter()
-                .any(|c| crate::graphics::target_ok(&c.kind, name) && c.files.contains(file)),
+                .any(|c| gwp::native_path(name) && c.files.contains(file))
+                || manifest
+                    .packages
+                    .iter()
+                    .any(|pkg| pkg.files.iter().any(|f| pkg.component(f).is_some_and(
+                        |mut expected| {
+                            if layout.game == layout.root.join("profile/garrysmod") {
+                                expected.original = None;
+                            }
+                            &expected == file
+                        }
+                    ))),
             "component not covered by the signed release"
         );
         let target = safe_join(&layout.game, name, true)?;
         if target.try_exists()? {
             let found = gwp::file_hash(&target)?;
-            if found != file.asset.sha256 && file.original.as_ref() != Some(&found) {
+            if file.original.as_ref() == Some(&found) {
+                // Steam or a previous rollback has already restored this file.
+                owned.remove(name);
+                continue;
+            }
+            if found != file.asset.sha256 {
                 // Steam or the user has replaced this component. Leave it alone.
-                previous.components.remove(name);
+                owned.remove(name);
                 if let Some(h) = &file.original {
-                    protected_backups.push(h.clone())
+                    protected_backups.insert(h);
                 }
                 continue;
             }
+        } else if file.original.is_none() {
+            // An earlier attempt already removed this extra file.
+            owned.remove(name);
+            continue;
         }
         if let Some(hash) = &file.original {
             let backup = safe_join(&layout.base.join("stock"), hash, false)?;
@@ -279,45 +240,10 @@ fn detach(layout: &Layout, trust: &Trust) -> Result<()> {
     }
     // Restore stock files and remove unmodified GrailWar binaries through the same
     // crash-recoverable component journal as installation. A retry is idempotent.
-    if !old.components.is_empty() {
-        let mut next = old.clone();
-        next.components.clear();
-        next.transaction = random_id();
-        layout.commit(&previous, &next, false)?;
-    }
-    let addon = layout.addon();
-    if managed_dir(&addon)? {
-        // Never traverse a junction, including an unexpected one inside the addon.
-        for node in walkdir::WalkDir::new(&addon)
-            .follow_links(false)
-            .contents_first(true)
-        {
-            let e = node?;
-            let p = e.path();
-            let meta = p.symlink_metadata()?;
-            if link(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                empty(p)?;
-                continue;
-            }
-            let Some(name) = p
-                .strip_prefix(&addon)?
-                .to_str()
-                .and_then(|s| gwp::checked_path(s).ok())
-            else {
-                continue;
-            };
-            if let Some(hash) = old.files.get(&name)
-                && meta.is_file()
-                && gwp::file_hash(p)? == *hash
-            {
-                remove_owned(p)?;
-            }
-        }
-    }
-    layout.tidy("")?;
+    layout.restore_components(&old, &owned)?;
+    ensure!(!steam::running()?, "Дождитесь закрытия игры.");
+    clean_addon(&layout.addon(), &old.files, steam::running)?;
+    layout.tidy()?;
     for file in old.components.values() {
         if let Some(hash) = &file.original
             && !protected_backups.contains(hash)
@@ -338,7 +264,48 @@ fn detach(layout: &Layout, trust: &Trust) -> Result<()> {
     }
     empty(&layout.base)
 }
-fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
+fn clean_addon(
+    addon: &Path,
+    files: &std::collections::BTreeMap<String, String>,
+    mut running: impl FnMut() -> Result<bool>,
+) -> Result<()> {
+    if !managed_dir(addon)? {
+        return Ok(());
+    }
+    for node in walkdir::WalkDir::new(addon)
+        .follow_links(false)
+        .contents_first(true)
+    {
+        let e = node?;
+        let p = e.path();
+        let meta = p.symlink_metadata()?;
+        if link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            ensure!(!running()?, "Дождитесь закрытия игры.");
+            empty(p)?;
+            continue;
+        }
+        let Some(name) = p
+            .strip_prefix(addon)?
+            .to_str()
+            .and_then(|s| gwp::checked_path(s).ok())
+        else {
+            continue;
+        };
+        if let Some(hash) = files.get(&name)
+            && meta.is_file()
+            && gwp::file_hash(p)? == *hash
+        {
+            // Steam may have launched the game while a large map was being hashed.
+            ensure!(!running()?, "Дождитесь закрытия игры.");
+            remove_owned(p)?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
     if let Some(Receipt { id, mut games }) = receipts(root)? {
         // Steam can move an installation after the receipt was recorded.
         let custom = fs::read(root.join("steam.json"))
@@ -354,6 +321,8 @@ fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
         {
             games.push(game.directory)
         }
+        let mut missing = false;
+        let mut recovered = false;
         for path in games {
             ensure!(
                 path.file_name()
@@ -361,34 +330,51 @@ fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
                 "invalid Steam directory"
             );
             let base = path.join(".grailwar-platform");
-            if !managed_dir(&path)? || !managed_dir(&base)? {
+            if !managed_dir(&path)? {
+                missing = true;
                 continue;
             }
-            if owner(&base)?.as_ref() != Some(&id) {
+            if !managed_dir(&base)? {
                 continue;
+            }
+            match owner(&base)? {
+                Some(marker) if marker == id => {}
+                None if base.join("active.json").try_exists()?
+                    || base.join("pending.json").try_exists()? =>
+                {
+                    anyhow::bail!(
+                        "Не найдена метка установки GrailWar. Сохраните каталог восстановления."
+                    )
+                }
+                _ => continue,
             }
             let layout = Layout::new(&path, root)?;
             detach(&layout, trust)?;
             // Also handle an aborted first install without a release.
             if managed_dir(&base.join("transactions"))? {
-                layout.tidy("")?;
+                layout.tidy()?;
             }
             for folder in ["transactions", "stock"] {
                 empty(&base.join(folder))?;
             }
             remove_owned(&base.join(MARKER))?;
             empty(&base)?;
+            recovered = true;
         }
+        ensure!(
+            !missing || recovered,
+            "Библиотека Steam недоступна. Подключите диск и повторите восстановление."
+        );
     }
     remove_owned(&root.join(RECEIPT))?;
     remove_owned(&root.join(TICKET))
 }
-fn remove(product: Product, purge: bool) -> Result<i32> {
-    let root = product.root()?;
+fn remove(purge: bool) -> Result<i32> {
+    let root = gw_session::data_dir()?;
     let Ok(guard) = app_guard(&root) else {
         return Ok(10);
     };
-    let update = if product == Product::Launcher {
+    let update = {
         if root.join(RECEIPT).try_exists()? && steam::running()? {
             return Ok(11);
         }
@@ -396,12 +382,10 @@ fn remove(product: Product, purge: bool) -> Result<i32> {
             return Ok(10);
         };
         remove_game_files(&root, &Trust::load()?)?;
-        Some(lock)
-    } else {
-        None
+        lock
     };
     // Logout is best effort when disconnected. Always erase local credentials.
-    let scope = product.scope();
+    let scope = "launcher";
     if let Ok(mut api) = Api::new(&root, scope)
         && api.logged_in()
     {
@@ -412,10 +396,29 @@ fn remove(product: Product, purge: bool) -> Result<i32> {
     }
     remove_owned(&root.join(format!("{scope}.bin")))?;
     if purge {
-        clear_cache(&root, product)?
+        let dir = root.join("profile/garrysmod");
+        if managed_dir(&root.join("profile"))? && managed_dir(&dir)? {
+            let layout = Layout::new(&dir, &root)?;
+            detach(&layout, &Trust::load()?)?;
+            for name in [
+                "garrysmod/addons",
+                "garrysmod",
+                "garrysmod/lua/bin",
+                "garrysmod/lua",
+                "garrysmod",
+                "bin/win64/locales",
+                "bin/win64",
+                "bin",
+            ] {
+                empty(&dir.join(name))?
+            }
+            empty(&dir)?;
+            empty(&root.join("profile"))?;
+        }
+        clear_cache(&root)?
     }
     drop(update);
-    if product == Product::Launcher {
+    {
         remove_owned(&root.join("client.lock"))?;
     }
     drop(guard);
@@ -428,7 +431,7 @@ fn remove(product: Product, purge: bool) -> Result<i32> {
 }
 /// Called before Tauri initialization and before its single-instance checks.
 /// The NSIS hook passes only these two exact commands. No arbitrary path or URL.
-pub fn run_if_requested(product: Product) {
+pub fn run_if_requested() {
     let mut args = std::env::args_os().skip(1);
     let Some(op) = args.next() else { return };
     if op != "--grailwar-uninstall" || args.next().is_some() {
@@ -440,7 +443,7 @@ pub fn run_if_requested(product: Product) {
     if !matches!(mode.as_str(), "keep" | "purge") {
         std::process::exit(12)
     }
-    let result = remove(product, mode == "purge");
+    let result = remove(mode == "purge");
     std::process::exit(result.unwrap_or(12))
 }
 #[cfg(test)]

@@ -26,12 +26,12 @@ export function action(id:string,label:string,shape?:string,cls='',attrs=''){
 export function ib(id:string,label:string,shape:string,sz=20,cls=''){
   return `<button type="button" class="ib ${cls}" title="${esc(label)}" aria-label="${esc(label)}" data-action="${esc(id)}">${icon(shape,sz)}</button>`
 }
-export function titlebar(nav:string,publisher=false){
+export function titlebar(nav:string){
   return `<div class="topbar" data-tauri-drag-region>
-    <div class="identity" data-tauri-drag-region><img src="/logo.png" width="48" height="48" alt=""><b>GrailWar${publisher?'<em>Publisher</em>':''}</b></div>
+    <div class="identity" data-tauri-drag-region><img src="/logo.png" width="48" height="48" alt=""><b>GrailWar</b></div>
     ${nav}<div class="flex-gap" data-tauri-drag-region></div>
     <button id="account" class="profile" data-action="account">${icon('user')}Профиль</button>
-    ${publisher?'':ib('settings','Настройки','settings',22)}
+    ${ib('settings','Настройки','settings',22)}
     <div class="winbuttons">${ib('minimize','Свернуть','min',18)}${ib('maximize','Развернуть или восстановить','max',16)}${ib('close','Закрыть','close',19,'shut')}</div></div>`
 }
 let timer=0
@@ -49,7 +49,29 @@ export function toast(message:unknown,bad=false){
   window.clearTimeout(timer)
   timer=window.setTimeout(()=>node.hidden=true,bad?10000:4500)
 }
-export const fail=(e:unknown)=>toast(e instanceof Error?e.message:String(e),true)
+// Only fixed messages cross into the player-facing error display.
+const errors:[RegExp,string][]=[
+  [/отмен|приостановлена/i,'Операция отменена.'],
+  [/дождитесь|завершите текущую/i,'Дождитесь окончания операции и закройте игру.'],
+  [/закройте|игра уже запущена/i,'Сначала закройте игру.'],
+  [/недостаточно места/i,'Освободите место на диске и повторите загрузку.'],
+  [/видеокарт|видеодрайвер/i,'Проверьте совместимость видеокарты и обновите драйвер.'],
+  [/конфликт модул|зависимости|состав модул|настройки изменились/i,'Проверьте выбор модулей в настройках.'],
+  [/несовместим|сборк|не подходит|ветка garry/i,'Эта сборка игры не поддерживается. Проверьте обновления в Steam.'],
+  [/срок авторизации|войдите|подтверждени[яе].*ист[её]к/i,'Войдите через Steam ещё раз.'],
+  [/недостаточно прав|доступ запрещ[её]н/i,'Для этого действия недостаточно прав.'],
+  [/назначени|подтверждённой игры|доступная игра изменилась/i,'Проверьте запись на игру и обновите список серверов.'],
+  [/временно недоступ|не удалось загрузить/i,'Игровые ресурсы временно недоступны. Повторите загрузку позже.'],
+  [/обновите|устаревш|подписи обновления/i,'Требуется обновление лаунчера.'],
+  [/не найден steam|не установлен в библиотек/i,'Проверьте установку Garry’s Mod и папку Steam в настройках.'],
+  [/подключени|связаться|истёк срок|допуск|сервер не найден|до входа/i,'Не удалось подключиться. Проверьте соединение и повторите вход.'],
+  [/резервн|восстанов|поврежд/i,'Не удалось восстановить файлы. Закройте игру и повторите проверку.']
+]
+export function playerMessage(e:unknown){
+  const text=String(e)
+  return errors.find(([pattern])=>pattern.test(text))?.[1]||'Не удалось завершить операцию. Проверьте подключение и файлы игры.'
+}
+export const fail=(e:unknown)=>toast(playerMessage(e),true)
 export const modal=()=>$<HTMLDialogElement>('#modal')
 export function show(title:string,content:string,cls='',subtitle=''){
   const d=modal()
@@ -68,14 +90,14 @@ export function profileButton(p:Profile|null){
 }
 export const openPage=(kind:string,slug?:string)=>invoke<void>('page',{kind,slug:slug||null})
 let flow=0
-export async function connect(onSuccess:(p:Profile)=>void,publisher=false){
+export async function connect(onSuccess:(p:Profile)=>void){
   const n=++flow
   show('Вход через Steam',`<p>Запрашиваем подтверждение у grailwar.ru…</p>`,'compact')
   modal().onclose=()=>{flow++;modal().onclose=null}
   try {
     const pair=await invoke<Pair>('login')
     if(n!==flow)return
-    show('Подтвердите вход',`<p>Сверьте код в браузере и подтвердите вход через Steam на сайте GrailWar.${publisher?' Для публикации нужен аккаунт администратора GrailWar.':''}</p>
+    show('Подтвердите вход',`<p>Сверьте код в браузере и подтвердите вход через Steam на сайте GrailWar.</p>
       <div class="code">${esc(pair.code)}</div><p class="muted">Если код отличается, закройте страницу и отмените вход.</p>
       <div class="row end">${action('back','Отменить',undefined,'lite')}</div>`,'compact')
     while(n===flow && Date.now()<pair.expires*1000){

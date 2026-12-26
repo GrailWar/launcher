@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "grailwar-launcher"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "fs2",
@@ -1608,18 +1608,6 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "grailwar-runtime"
-version = "0.1.1"
-dependencies = [
- "anyhow",
- "gw-session",
- "gwp",
- "serde",
- "serde_json",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1675,12 +1663,11 @@ dependencies = [
 
 [[package]]
 name = "gw-platform"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ash",
  "base64 0.22.1",
- "ed25519-dalek",
  "fs2",
  "futures-util",
  "gw-presence",
@@ -1690,12 +1677,10 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "reqwest 0.12.28",
- "ring",
  "rusqlite",
  "semver",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1707,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "gw-presence"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1717,11 +1702,12 @@ dependencies = [
 
 [[package]]
 name = "gw-session"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "gwp",
+ "minisign-verify",
  "serde",
  "serde_json",
  "tempfile",
@@ -1731,7 +1717,7 @@ dependencies = [
 
 [[package]]
 name = "gwp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1754,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "gwp-ffi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gwp",

@@ -76,19 +76,63 @@ impl Reader {
         &self.index
     }
     pub fn verify(&self) -> Result<()> {
-        for i in 0..self.index.blocks.len() {
-            self.block(i)?;
+        self.verify_with(|_, _| Ok(()))
+    }
+    /// Stream checked blocks in physical order. Commit the destination only
+    /// after the stored payload and all catalog file hashes have matched.
+    pub fn verify_with(&self, mut visit: impl FnMut(&Block, &[u8]) -> Result<()>) -> Result<()> {
+        let mut stored = Sha256::new();
+        let mut files = BTreeMap::<&str, Sha256>::new();
+        for (i, b) in self.index.blocks.iter().enumerate() {
+            let raw = self.stored(i)?;
+            if self.index.catalog.is_some() {
+                stored.update(&raw);
+            }
+            let plain = Zeroizing::new(self.decode(b, raw)?);
+            if self.index.catalog.is_some() {
+                files.entry(&b.path).or_default().update(&*plain);
+            }
+            visit(b, &plain)?;
+        }
+        if let Some(c) = &self.index.catalog {
+            ensure!(
+                hex::encode(stored.finalize()) == c.data_sha256,
+                "Повреждены данные пакета."
+            );
+            for f in &c.files {
+                let hash = files
+                    .remove(f.path.as_str())
+                    .context("incomplete catalog")?;
+                ensure!(
+                    hex::encode(hash.finalize()) == f.sha256,
+                    "Контрольная сумма файла не совпала: {}",
+                    f.path
+                );
+            }
         }
         Ok(())
     }
-    pub fn block(&self, i: usize) -> Result<Vec<u8>> {
+    fn stored(&self, i: usize) -> Result<Vec<u8>> {
         let b = self.index.blocks.get(i).context("no such block")?;
         let mut data = vec![0; b.stored as usize];
-        {
-            let mut file = self.file.lock();
-            file.seek(SeekFrom::Start(b.offset))?;
-            file.read_exact(&mut data)?;
-        }
+        let mut file = self.file.lock();
+        file.seek(SeekFrom::Start(b.offset))?;
+        file.read_exact(&mut data)?;
+        Ok(data)
+    }
+    pub(crate) fn same_secret(&self, secret: Option<&Secret>) -> bool {
+        self.secret.as_ref() == secret
+    }
+    pub(crate) fn verified_stored(&self, i: usize) -> Result<Zeroizing<Vec<u8>>> {
+        let raw = Zeroizing::new(self.stored(i)?);
+        let _plain = Zeroizing::new(self.decode(&self.index.blocks[i], raw.to_vec())?);
+        Ok(raw)
+    }
+    pub fn block(&self, i: usize) -> Result<Vec<u8>> {
+        let data = self.stored(i)?;
+        self.decode(&self.index.blocks[i], data)
+    }
+    fn decode(&self, b: &Block, mut data: Vec<u8>) -> Result<Vec<u8>> {
         if let Some(key) = &self.secret {
             let cipher = XChaCha20Poly1305::new(key.as_slice().into());
             let mut nonce = [0; 24];
@@ -113,6 +157,13 @@ impl Reader {
             "corrupt block {}",
             b.path
         );
+        if self.index.catalog.is_some() && b.path.ends_with(".json") {
+            ensure!(
+                crate::public_config::validate(&data),
+                "Некорректные или закрытые настройки клиента: {}",
+                b.path
+            );
+        }
         Ok(data)
     }
 }
@@ -169,7 +220,9 @@ impl Vfs {
                     Reader::open(&path, key, secret).with_context(|| path.display().to_string())?;
                 let idx = reader.index();
                 ensure!(
-                    idx.package == pkg.id
+                    idx.catalog.as_ref().map(|c| &c.module) == pkg.module.as_ref()
+                        && idx.catalog.as_ref().is_none_or(|c| c.files == pkg.files)
+                        && idx.package == pkg.id
                         && idx.category == pkg.category
                         && idx.slot == p.slot
                         && idx.generation == p.generation
@@ -250,22 +303,45 @@ impl Vfs {
         Ok(n)
     }
     pub fn copy_to(&self, path: &str, w: &mut impl Write) -> Result<()> {
+        self.copy_to_with(path, w, |_| Ok(()))
+    }
+    /// Report bytes written after each authenticated block. A caller that
+    /// cancels or sees a digest error must discard the unfinished output.
+    pub fn copy_to_with(
+        &self,
+        path: &str,
+        w: &mut impl Write,
+        mut progress: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
         let f = self.lookup(path)?;
         let mut h = Sha256::new();
+        let mut done = 0;
+        progress(done)?;
         for &loc in &f.blocks {
             let data = self.load(loc)?;
             h.update(data.as_slice());
             w.write_all(&data)?;
+            done += data.len() as u64;
+            progress(done)?;
         }
         ensure!(hex::encode(h.finalize()) == f.hash, "file digest mismatch");
         Ok(())
     }
-    /// Conventional Source assets only. Lua stays inside the verified in-process VFS.
+    /// Only approved Source assets may be written to the managed addon.
     pub fn materialize(&self, path: &str, root: &Path) -> Result<()> {
+        self.materialize_with(path, root, |_| Ok(()))
+    }
+    /// Keep a previous file intact on cancellation or verification failure.
+    pub fn materialize_with(
+        &self,
+        path: &str,
+        root: &Path,
+        progress: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
         ensure!(asset_allowed(path), "cannot export script");
         let file = safe_join(root, path, true)?;
         let mut tmp = tempfile::NamedTempFile::new_in(file.parent().context("no parent")?)?;
-        self.copy_to(path, &mut tmp)?;
+        self.copy_to_with(path, &mut tmp, progress)?;
         tmp.as_file().sync_all()?;
         tmp.persist(file)?;
         Ok(())

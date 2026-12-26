@@ -1,7 +1,32 @@
 use super::*;
 use crate::{activation::Active, graphics::Selected};
-use gwp::{Asset, Builder, Component, ComponentFile, Manifest, Options, SigningKey, scan_assets};
+use gwp::{
+    Asset, Builder, Component, ComponentFile, Envelope, Manifest, Options, SigningKey, digest,
+    scan_assets,
+};
 use std::collections::BTreeMap;
+
+#[test]
+fn addon_cleanup_stops_if_steam_starts_gmod_and_can_resume() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let addon = home.path().join("addon");
+    fs::create_dir_all(addon.join("maps"))?;
+    let mut files = BTreeMap::new();
+    for name in ["maps/a.bsp", "maps/b.bsp"] {
+        fs::write(addon.join(name), name)?;
+        files.insert(name.to_owned(), digest(name));
+    }
+    let mut checks = 0;
+    let result = clean_addon(&addon, &files, || {
+        checks += 1;
+        Ok(checks == 2)
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(addon.join("maps"))?.count(), 1);
+    clean_addon(&addon, &files, || Ok(false))?;
+    assert!(!addon.exists());
+    Ok(())
+}
 
 #[test]
 fn app_lock_and_scoped_purge() -> Result<()> {
@@ -14,19 +39,13 @@ fn app_lock_and_scoped_purge() -> Result<()> {
     let id = random_id();
     let folder = root.join("builds").join(&id);
     fs::create_dir_all(&folder)?;
-    let pack = folder.join(format!("{id}.gwp"));
-    fs::write(&pack, b"package")?;
     fs::write(folder.join("user.png"), b"untouched")?;
-    fs::write(root.join("queue.json"), b"[]")?;
     let assets = root.join("objects");
     fs::create_dir(&assets)?;
     let object = assets.join(format!("{id}.bin.partial"));
     fs::write(&object, b"partial")?;
     fs::write(assets.join("notes.txt"), b"user")?;
-    clear_cache(root, Product::Publisher)?;
-    assert!(!pack.exists() && !root.join("queue.json").exists());
-    assert!(folder.join("user.png").is_file() && object.is_file());
-    clear_cache(root, Product::Launcher)?;
+    clear_cache(root)?;
     assert!(!object.exists());
     assert!(assets.join("notes.txt").is_file() && folder.join("user.png").is_file());
     Ok(())
@@ -42,6 +61,7 @@ fn uninstall_requires_signature_restores_stock_and_preserves_user_files() -> Res
     let mut trust = Trust {
         origin: "https://grailwar.ru".into(),
         manifest_keys: vec![],
+        package_keys: vec![],
         mirrors: vec![],
         updater_key: String::new(),
     };
@@ -103,6 +123,7 @@ fn uninstall_requires_signature_restores_stock_and_preserves_user_files() -> Res
     let active = Active {
         files,
         components,
+        modules: BTreeMap::new(),
         manifest: hash,
         channel: "testing".into(),
         generation: 1,
@@ -129,6 +150,22 @@ fn uninstall_requires_signature_restores_stock_and_preserves_user_files() -> Res
     assert!(layout.game.join(dll).exists());
     assert_eq!(fs::read(layout.game.join(stock))?, b"changed");
     fs::write(&backup, b"stock")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Force a real sharing violation after the binary swap but before
+        // cleanup. Recovery must still know which stock copy it can remove.
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(layout.addon().join("materials/original.png"))?;
+        assert!(detach(&layout, &trust).is_err());
+        assert!(!layout.game.join(dll).exists());
+        assert_eq!(fs::read(layout.game.join(stock))?, b"stock");
+        assert_eq!(layout.current()?.components, active.components);
+        assert!(backup.exists());
+        drop(locked);
+    }
     detach(&layout, &trust)?;
     assert!(!layout.game.join(dll).exists());
     assert_eq!(fs::read(layout.game.join(stock))?, b"stock");
@@ -159,12 +196,15 @@ fn moving_steam_preserves_ownership_and_a_replaced_copy_is_ignored() -> Result<(
     let moved = libs.path().join("moved/GarrysMod");
     fs::create_dir(moved.parent().unwrap())?;
     fs::rename(&game, &moved)?;
+    let trust = Trust::load()?;
+    assert!(remove_game_files(home.path(), &trust).is_err());
+    assert!(home.path().join(RECEIPT).is_file());
     let moved_layout = tracked_layout(home.path(), &moved)?;
     assert_eq!(owner(&moved_layout.base)?, Some(id));
     fs::create_dir(&game)?;
     let foreign = tracked_layout(other.path(), &game)?;
     let foreign_id = owner(&foreign.base)?;
-    remove_game_files(home.path(), &Trust::load()?)?;
+    remove_game_files(home.path(), &trust)?;
     assert!(!moved_layout.base.exists());
     assert_eq!(owner(&foreign.base)?, foreign_id);
     assert!(!home.path().join(RECEIPT).exists());

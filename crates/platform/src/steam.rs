@@ -8,14 +8,33 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use tokio_util::sync::CancellationToken;
 
 pub const APP_ID: &str = "4000";
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Game {
+    #[serde(default)]
+    pub display: crate::engine::DisplayMode,
     pub steam: PathBuf,
     pub directory: PathBuf,
     pub build: String,
     pub branch: String,
+}
+impl Game {
+    /// Downloads and admission can outlast an update or a Steam library move.
+    pub(crate) fn recheck(&self) -> Result<()> {
+        let current = discover(Some(
+            self.steam.parent().context("Не найден каталог Steam.")?,
+        ))?;
+        ensure!(
+            self.steam == current.steam
+                && self.directory == current.directory
+                && self.build == current.build
+                && self.branch == current.branch,
+            "Установка Garry’s Mod изменилась. Дождитесь окончания обновления в Steam и повторите проверку."
+        );
+        Ok(())
+    }
 }
 fn pairs(s: &str) -> Vec<(String, String)> {
     let mut pairs = vec![];
@@ -133,7 +152,9 @@ pub fn discover(custom: Option<&Path>) -> Result<Game> {
             "Повреждён манифест Steam."
         );
         ensure!(
-            val("stateflags") == "4" && val("buildid").parse::<u64>().is_ok_and(|n| n > 0),
+            val("stateflags") == "4"
+                && gwp::valid_build(val("buildid"))
+                && val("buildid").bytes().any(|b| b != b'0'),
             "Дождитесь окончания установки Garry’s Mod в Steam."
         );
         let branch = val("betakey");
@@ -159,11 +180,12 @@ pub fn discover(custom: Option<&Path>) -> Result<Game> {
             "bin/win64/shaderapidx9.dll",
         ] {
             ensure!(
-                pe64(&dir.join(name)).unwrap_or(false),
+                pe64(&dir.join(name), name.ends_with(".dll")).unwrap_or(false),
                 "Нужна установка x86-64. Проверьте файлы в Steam ({name})."
             );
         }
         return Ok(Game {
+            display: Default::default(),
             steam: steam.join("steam.exe"),
             directory: dir,
             build: val("buildid").to_string(),
@@ -176,7 +198,11 @@ pub fn discover(custom: Option<&Path>) -> Result<Game> {
     }
     bail!("Garry’s Mod не установлен в библиотеках Steam.")
 }
-pub fn pe64(p: &Path) -> Result<bool> {
+pub fn pe64(p: &Path, dll: bool) -> Result<bool> {
+    let meta = p.symlink_metadata()?;
+    if link(&meta) || !meta.is_file() || meta.len() < 64 {
+        return Ok(false);
+    }
     let mut f = fs::File::open(p)?;
     let mut h = [0u8; 64];
     f.read_exact(&mut h)?;
@@ -184,21 +210,34 @@ pub fn pe64(p: &Path) -> Result<bool> {
         return Ok(false);
     }
     let pos = u32::from_le_bytes(h[60..64].try_into()?);
+    if pos < 64 || u64::from(pos) + 26 > meta.len() {
+        return Ok(false);
+    }
     f.seek(SeekFrom::Start(pos as u64))?;
-    f.read_exact(&mut h[..6])?;
-    Ok(&h[..6] == b"PE\0\0\x64\x86")
+    f.read_exact(&mut h[..26])?;
+    let sections = u16::from_le_bytes(h[6..8].try_into()?);
+    let optional = u16::from_le_bytes(h[20..22].try_into()?);
+    let flags = u16::from_le_bytes(h[22..24].try_into()?);
+    Ok(&h[..6] == b"PE\0\0\x64\x86"
+        && (1..=96).contains(&sections)
+        && optional >= 112
+        && u64::from(pos) + 24 + u64::from(optional) + 40 * u64::from(sections) <= meta.len()
+        && flags & 2 != 0
+        && (flags & 0x2000 != 0) == dll
+        && h[24..26] == [0x0b, 0x02])
 }
 #[cfg(windows)]
 pub fn running() -> Result<bool> {
-    Ok(!game_pids()?.is_empty())
+    Ok(!game_processes()?.is_empty())
 }
 #[cfg(windows)]
-pub(crate) fn game_pids() -> Result<Vec<u32>> {
+pub(crate) fn game_processes() -> Result<Vec<(u32, u32)>> {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::*,
     };
-    // Read only the executable names needed to prevent an update during play.
+    // Keep parent IDs from the same snapshot. CEF may run several helpers
+    // under the game's executable name. Any of them still blocks a file swap.
     unsafe {
         let handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if handle == INVALID_HANDLE_VALUE {
@@ -226,11 +265,15 @@ pub(crate) fn game_pids() -> Result<Vec<u32>> {
                 name.to_ascii_lowercase().as_str(),
                 "gmod.exe" | "gmod_win64.exe" | "gmod_win32.exe"
             ) {
-                found.push(data.th32ProcessID);
+                found.push((data.th32ProcessID, data.th32ParentProcessID));
             }
             ok = Process32NextW(handle, &mut data);
         }
+        let last = std::io::Error::last_os_error();
         CloseHandle(handle);
+        if last.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+            return Err(last.into());
+        }
         Ok(found)
     }
 }
@@ -273,16 +316,22 @@ pub fn arguments(addr: SocketAddr) -> Vec<String> {
         addr.to_string(),
     ]
 }
-pub fn play(game: &Game, addr: SocketAddr) -> Result<()> {
-    launch(game, arguments(addr))
-}
-pub(crate) fn play_map(game: &Game, addr: SocketAddr) -> Result<()> {
-    let mut args = arguments(addr);
-    args.insert(3, "-noworkshop".into());
-    launch(game, args)
-}
-fn launch(game: &Game, args: Vec<String>) -> Result<()> {
+pub(crate) fn play(
+    game: &Game,
+    addr: SocketAddr,
+    preload: bool,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    game.recheck()?;
     ensure!(!running()?, "Закройте Garry’s Mod перед запуском.");
+    let mut args = arguments(addr);
+    if preload {
+        args.insert(3, "-noworkshop".into());
+    }
+    if let Some(v) = game.display.arguments() {
+        args.insert(3, v.into())
+    }
+    ensure!(!cancel.is_cancelled(), "Запуск отменён.");
     Command::new(&game.steam)
         .args(args)
         .spawn()

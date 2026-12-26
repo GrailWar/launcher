@@ -26,6 +26,7 @@ pub struct Settings {
     pub server: String,
     pub auto_update: bool,
     pub prelaunch: bool,
+    pub display: gw_platform::engine::DisplayMode,
     pub minimize: bool,
     pub discord: bool,
     pub interval_secs: u64,
@@ -40,6 +41,7 @@ impl Default for Settings {
             server: String::new(),
             auto_update: true,
             prelaunch: false,
+            display: Default::default(),
             minimize: true,
             discord: true,
             interval_secs: 0,
@@ -52,6 +54,11 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.graphics.modules.len() <= 256
+                && self.graphics.modules.keys().all(|k| gwp::valid_id(k)),
+            "Недопустимый выбор модулей."
+        );
         ensure!(
             self.server.len() <= 128
                 && self
@@ -114,8 +121,18 @@ pub struct JoinTimes {
     pub map: Option<u64>,
     pub preparation: Option<u64>,
 }
+#[derive(Clone, Copy, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    #[default]
+    Idle,
+    Restoring,
+    Failed,
+}
 pub struct Hub {
     pub root: PathBuf,
+    pub watching: std::sync::atomic::AtomicBool,
+    pub recovery: Mutex<Recovery>,
     pub settings: Mutex<Settings>,
     pub view: watch::Sender<View>,
     pub status: watch::Receiver<Status>,
@@ -127,7 +144,7 @@ pub struct Hub {
     pub pinned: Mutex<Option<String>>,
     pub timers: Mutex<Vec<(String, u64)>>,
     pub menu: Mutex<Option<Arc<gw_platform::standby::Menu>>>,
-    pub handoff: Mutex<Option<std::net::SocketAddr>>,
+    pub handoff: Mutex<bool>,
     pub map: Mutex<Option<Arc<gw_platform::play::MapLoad>>>,
     pub times: Mutex<JoinTimes>,
 }
@@ -139,14 +156,18 @@ impl Hub {
         let times = history
             .symlink_metadata()
             .ok()
-            .filter(|m| m.is_file() && m.len() < 4096)
+            .filter(|m| m.is_file() && !gwp::link(m) && m.len() < 4096)
             .and_then(|_| std::fs::read(&history).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
         let path = root.join("settings.json");
         let prefs = if path.exists() {
             (|| -> Result<Settings> {
-                ensure!(path.metadata()?.len() < 32768, "Ошибка настройки.");
+                let meta = path.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && !gwp::link(&meta) && meta.len() < 32768,
+                    "Ошибка настройки."
+                );
                 let p: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
                 p.validate()?;
                 Ok(p)
@@ -166,6 +187,8 @@ impl Hub {
         });
         Ok((
             Arc::new(Self {
+                watching: Default::default(),
+                recovery: Mutex::default(),
                 root,
                 settings: Mutex::new(prefs),
                 view,
@@ -205,14 +228,27 @@ impl Hub {
                 .and_then(Server::online);
         });
     }
-    pub fn prefs(&self, new: Settings) -> Result<()> {
+    fn prefs(&self, new: Settings, previous: &Settings) -> Result<()> {
         new.validate()?;
         {
             let mut s = self.settings.lock();
             ensure!(
-                new.server == s.server || self.cancel.lock().is_none(),
-                "Сначала завершите текущую операцию."
+                s.server == previous.server && s.graphics.modules == previous.graphics.modules,
+                "Настройки изменились. Откройте их ещё раз."
             );
+            let modules_changed = new.graphics.modules != s.graphics.modules;
+            if new.server != s.server || modules_changed {
+                ensure!(
+                    self.cancel.lock().is_none(),
+                    "Сначала завершите текущую операцию."
+                );
+            }
+            if modules_changed {
+                ensure!(
+                    *self.recovery.lock() == Recovery::Idle && !steam::running()?,
+                    "Дождитесь завершения игры и восстановления файлов."
+                );
+            }
             atomic(
                 &self.root.join("settings.json"),
                 &serde_json::to_vec_pretty(&new)?,
@@ -238,7 +274,9 @@ impl Hub {
         } else {
             None
         };
-        steam::discover(path.as_deref())
+        let mut game = steam::discover(path.as_deref())?;
+        game.display = self.settings.lock().display;
+        Ok(game)
     }
     pub fn update(&self, app: &AppHandle, p: Progress) {
         *self.progress.lock() = Some(p.clone());
@@ -339,12 +377,32 @@ impl Hub {
         }
     }
 }
+// Keep connection addresses, service URLs and platform policy on the Rust side.
+fn player_config(boot: Bootstrap) -> Value {
+    let servers: Vec<_> = boot
+        .servers
+        .iter()
+        .map(|s| {
+            json!({
+                "id":s.id,"session_title":s.name,"state":s.state,"age":s.age,
+                "players":s.players,"capacity":s.capacity,"play":s.play,
+                "release":(s.generation > 0).then(||format!("{}:{}",s.channel,s.generation))
+            })
+        })
+        .collect();
+    json!({"servers":servers,"news":boot.news,"maintenance":boot.maintenance,
+        "updater":!boot.updater.is_empty(),"discord":{"interval_secs":boot.discord.interval_secs}})
+}
+
 #[tauri::command]
 pub fn overview(state: State<'_, Arc<Hub>>) -> Value {
     let h = state.inner();
     let (boot, err) = {
         let f = h.feed.lock();
-        (f.snapshot(), f.error.clone())
+        (
+            f.snapshot(),
+            f.error.as_ref().map(|_| "Не удалось связаться с сайтом."),
+        )
     };
     let status = *h.status.borrow();
     let (state, label) = {
@@ -352,9 +410,10 @@ pub fn overview(state: State<'_, Arc<Hub>>) -> Value {
         (v.state, v.state.label())
     };
     let menu = h.open_menu().is_some();
-    let connect = h.handoff.lock().map(|a| a.to_string());
+    let connect = *h.handoff.lock();
     let stage = h.map.lock().as_ref().map(|m| m.phase());
-    json!({"config":boot,"problem":err,"settings":h.settings.lock().clone(),"menu":menu,"connect":connect,"mapStage":stage,
+    let recovery = *h.recovery.lock();
+    json!({"config":boot.map(player_config),"problem":err,"recovery":recovery,"settings":h.settings.lock().clone(),"menu":menu,"connect":connect,"mapStage":stage,
         "discord":status,"activity":state,"label":label,"progress":h.progress.lock().clone(),
         "busy":h.cancel.lock().is_some(),"version":VERSION})
 }
@@ -372,24 +431,70 @@ pub async fn refresh(
         .map_err(error)
 }
 #[tauri::command]
-pub fn save(app: AppHandle, state: State<'_, Arc<Hub>>, settings: Settings) -> Reply<()> {
-    state.prefs(settings).map_err(error)?;
+pub async fn save(
+    app: AppHandle,
+    state: State<'_, Arc<Hub>>,
+    account: State<'_, Account>,
+    settings: Settings,
+) -> Reply<()> {
+    settings.validate().map_err(error)?;
+    let previous = state.settings.lock().clone();
+    if settings.graphics.modules != previous.graphics.modules {
+        if state.cancel.lock().is_some() || steam::running().map_err(error)? {
+            return Err("Дождитесь завершения игры и обновления.".into());
+        }
+        if settings.server != previous.server {
+            return Err("Сначала выберите сервер.".into());
+        }
+        let (boot, mut m) = catalog(&state, &account).await?;
+        let game = state.game().map_err(error)?;
+        let prefs = settings.graphics.modules.clone();
+        let original = previous.graphics.modules.clone();
+        let trust = account.api.read().await.trust.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+            for id in original.keys().chain(prefs.keys()) {
+                ensure!(
+                    original.get(id) == prefs.get(id)
+                        || m.packages.iter().any(|p| &p.id == id && !p.required()),
+                    "Состав модулей изменился. Откройте настройки ещё раз."
+                );
+            }
+            m.select_modules(&prefs, Some(&game.build))?;
+            trust.package_keys(&m)?;
+            graphics::select(&m, &boot, &game)?;
+            Ok(())
+        })
+        .await
+        .map_err(error)?
+        .map_err(error)?;
+    }
+    state.prefs(settings, &previous).map_err(error)?;
     state.publish(&app);
     Ok(())
 }
 #[tauri::command]
 pub async fn choose_steam(app: AppHandle, state: State<'_, Arc<Hub>>, reset: bool) -> Reply<()> {
-    if state.cancel.lock().is_some() {
-        return Err("Дождитесь окончания операции.".into());
+    let selection = if reset {
+        None
+    } else {
+        let Some(steam) = desktop::pick(app, "Папка Steam со steam.exe").await? else {
+            return Ok(());
+        };
+        steam::discover(Some(&steam)).map_err(error)?;
+        Some(steam)
+    };
+    let active = state.cancel.lock();
+    if active.is_some()
+        || *state.recovery.lock() != Recovery::Idle
+        || steam::running().map_err(error)?
+    {
+        return Err("Дождитесь завершения игры и восстановления файлов.".into());
     }
     let path = state.root.join("steam.json");
-    if reset {
-        if path.exists() {
-            std::fs::remove_file(path).map_err(error)?;
-        }
-    } else if let Some(steam) = desktop::pick(app, "Папка Steam со steam.exe").await? {
-        steam::discover(Some(&steam)).map_err(error)?;
+    if let Some(steam) = selection {
         atomic(&path, &serde_json::to_vec(&steam).map_err(error)?).map_err(error)?;
+    } else if path.try_exists().map_err(error)? {
+        std::fs::remove_file(path).map_err(error)?;
     }
     Ok(())
 }
@@ -400,34 +505,37 @@ pub async fn diagnostics(
     extended: bool,
 ) -> Reply<Value> {
     let s = state.inner().clone();
-    let trust = account.api.read().await.trust.clone();
+    let api = account.api.read().await.clone();
+    if extended && !api.me().await.map_err(error)?.staff {
+        return Err("Недостаточно прав.".into());
+    }
+    let trust = api.trust;
     tauri::async_runtime::spawn_blocking(move || {
         let game = s.game();
-        let (version, issue) = match &game {
-            Ok(g) => match install::cached_version(&s.root, g) {
-                Ok(v) => (v, None),
-                Err(e) => (None, Some(e.to_string())),
-            },
-            Err(e) => (None, Some(e.to_string())),
-        };
-        let gpu = extended.then(graphics::probe);
-        let mut value = json!({"game":game.as_ref().ok(),"installed":version,"problem":issue,
-            "release_keys":trust.manifest_keys.len(),"updater":!trust.updater_key.is_empty(),
-            "vulkan":gpu.as_ref().and_then(|g|g.as_ref().ok()),
-            "gpu_error":gpu.and_then(|r|r.err()).map(error),"game_running":steam::running().ok(),
-            "free":fs2::available_space(&s.root).ok(),"timings":s.timers.lock().clone(),"joins":s.times.lock().clone()});
-        if extended {
-            let bytes = std::fs::read_dir(s.root.join("objects"))
+        let version = install::cached_version(&s.root);
+        let issue = if game.is_err() {Some("Проверьте установку Garry’s Mod в Steam.")}
+            else if version.is_err() {Some("Проверьте файлы GrailWar.")} else {None};
+        if !extended {
+            return json!({"game":game.is_ok(),"installed":version.is_ok_and(|v|v.is_some()),
+                "problem":issue,"updater":!trust.updater_key.is_empty()});
+        }
+        let gpu = graphics::probe();
+        let bytes = std::fs::read_dir(s.root.join("objects"))
                 .into_iter()
                 .flatten()
                 .flatten()
-                .filter_map(|e| e.metadata().ok())
-                .filter(|e| e.is_file())
+                .filter_map(|e| e.path().symlink_metadata().ok())
+                .filter(|e| e.is_file() && !gwp::link(e))
                 .map(|e| e.len())
                 .sum::<u64>();
-            value["cache"] = json!(bytes);
-        }
-        value
+        let times = s.times.lock().clone();
+        json!({"game":game.as_ref().ok().map(|g|json!({"build":g.build,"branch":g.branch})),
+            "installed":version.ok().flatten(),"problem":issue,"cache":bytes,
+            "release_keys":trust.manifest_keys.len(),"package_keys":trust.package_keys.len(),
+            "updater":!trust.updater_key.is_empty(),"vulkan":gpu.as_ref().ok(),
+            "gpu_error":gpu.err().map(error),"game_running":steam::running().ok(),
+            "free":fs2::available_space(&s.root).ok(),"timings":s.timers.lock().clone(),
+            "joins":{"normal":times.normal,"menu":times.menu,"map":times.map,"preparation":times.preparation}})
     })
     .await
     .map_err(error)
@@ -465,5 +573,114 @@ pub async fn state_events(app: AppHandle, hub: Arc<Hub>) {
             }
         }
         hub.publish(&app);
+    }
+}
+
+async fn catalog(h: &Hub, account: &Account) -> Reply<(Bootstrap, gwp::Manifest)> {
+    let boot = h
+        .feed
+        .lock()
+        .snapshot()
+        .ok_or("Обновите список серверов.")?;
+    let settings = h.settings.lock().clone();
+    let server = settings.select(&boot).ok_or("Выберите сервер.")?;
+    let api = account.api.read().await.clone();
+    let (_, m) = api
+        .manifest(&server.channel)
+        .await
+        .map_err(error)?
+        .ok_or("Нет доступных модулей.")?;
+    if m.generation < server.generation {
+        return Err("Обновите список серверов.".into());
+    }
+    Ok((boot, m))
+}
+#[tauri::command]
+pub async fn modules(state: State<'_, Arc<Hub>>, account: State<'_, Account>) -> Reply<Value> {
+    let (boot, m) = catalog(&state, &account).await?;
+    let hub = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || -> Reply<Value> {
+        let game = hub.game().map_err(error)?;
+        let status = install::module_status(&hub.root, &m).map_err(error)?;
+        let hardware = graphics::hardware_support(&m);
+        let settings = hub.settings.lock().graphics.clone();
+        Ok(Value::Array(
+            m.packages
+                .iter()
+                .map(|p| {
+                    let meta = p.module.as_ref();
+                    let enabled = p.required()
+                        || settings
+                            .modules
+                            .get(&p.id)
+                            .copied()
+                            .unwrap_or_else(|| meta.is_some_and(|v| v.enabled_by_default));
+                    let problem = graphics::compatibility(p, &boot, &game, hardware)
+                        .err()
+                        .map(error);
+                    json!({"id":p.id,"name":p.title,"description":meta.map(|x|&x.description),
+                "icon":meta.map(|x|&x.icon),"required":p.required(),"enabled":enabled,
+                "compatible":problem.is_none(),"reason":problem,
+                "size":p.parts.iter().map(|v|v.asset.size).sum::<u64>(),"status":status.get(&p.id),
+                "dependencies":p.dependencies,"conflicts":meta.map(|x|&x.conflicts)})
+                })
+                .collect(),
+        ))
+    })
+    .await
+    .map_err(error)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_overview_only_exposes_ui_fields_and_expires_permissions() {
+        let boot = Bootstrap {
+            protocol: 1,
+            maintenance: false,
+            news: vec![],
+            discord: Default::default(),
+            gmod_builds: Some(vec!["12345678".into()]),
+            disabled: Some(vec!["internal".into()]),
+            updater: "https://grailwar.ru/api/v1/client/launcher".into(),
+            servers: vec![
+                serde_json::from_value(json!({
+                    "id":"a","session_title":"Game","address":"127.0.0.1:27015",
+                    "state":"LOBBY","players":4,"capacity":16,"age":1,"channel":"production",
+                    "generation":3,"play":{"kind":"admin","event":0}
+                }))
+                .unwrap(),
+            ],
+        };
+        let mut feed = Feed {
+            boot: Some(boot),
+            checked: Some(Instant::now()),
+            ..Default::default()
+        };
+        let view = player_config(feed.snapshot().unwrap());
+        assert_eq!(view["updater"], true);
+        assert_eq!(view["servers"][0]["release"], "production:3");
+        assert_eq!(view["servers"][0]["play"]["kind"], "admin");
+        let raw = view.to_string();
+        for value in [
+            "127.0.0.1",
+            "https:",
+            "application_id",
+            "12345678",
+            "internal",
+            "protocol",
+        ] {
+            assert!(!raw.contains(value));
+        }
+        feed.error = Some("unavailable".into());
+        assert!(player_config(feed.snapshot().unwrap())["servers"][0]["play"].is_null());
+        feed.error = None;
+        feed.checked = Some(Instant::now() - Duration::from_secs(60));
+        let stale = player_config(feed.snapshot().unwrap());
+        let server = &stale["servers"][0];
+        assert!(server["play"].is_null() && server["players"].is_null());
+        assert_eq!(server["state"], "OFFLINE");
     }
 }

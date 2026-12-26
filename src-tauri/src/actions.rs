@@ -1,6 +1,6 @@
 use crate::{
     desktop::{Account, Reply, error},
-    model::{Hub, Settings},
+    model::{Hub, Recovery, Settings},
 };
 use anyhow::{Context, Result, bail, ensure};
 use gw_platform::{
@@ -40,14 +40,29 @@ struct Job {
     cancel: CancellationToken,
 }
 impl Job {
-    fn begin(app: AppHandle, hub: Arc<Hub>) -> Result<Self> {
+    fn begin(app: AppHandle, hub: Arc<Hub>, op: Operation) -> Result<Self> {
         let cancel = CancellationToken::new();
         {
             let mut active = hub.cancel.lock();
             ensure!(active.is_none(), "Дождитесь окончания операции.");
+            match *hub.recovery.lock() {
+                Recovery::Restoring => bail!("Дождитесь восстановления файлов игры."),
+                Recovery::Failed if !matches!(op, Operation::Restore | Operation::Steam) => {
+                    bail!("Сначала восстановите штатные файлы игры.")
+                }
+                _ => {}
+            }
             *active = Some(cancel.clone());
         }
-        hub.update(&app, progress("prepare", 0, 0));
+        let phase = if matches!(
+            op,
+            Operation::Repair | Operation::Restore | Operation::Steam
+        ) {
+            "restore"
+        } else {
+            "prepare"
+        };
+        hub.update(&app, progress(phase, 0, 0));
         hub.publish(&app);
         Ok(Self { app, hub, cancel })
     }
@@ -58,20 +73,27 @@ impl Job {
     fn updating(&self) {
         self.hub.view.send_modify(|v| v.state = Activity::Updating);
     }
-    async fn upgrade(&self, api: &Api, b: &Bootstrap) -> Result<bool> {
-        ensure!(
-            !api.trust.updater_key.is_empty() && !b.updater.is_empty(),
-            "Обновление лаунчера ещё не настроено владельцем проекта."
-        );
-        let Some(update) = crate::updater::check(&self.app, api, &b.updater, "Launcher").await?
-        else {
-            return Ok(false);
-        };
+    fn ready_to_upgrade(&self) -> Result<()> {
         self.check()?;
         ensure!(
             !steam::running()?,
             "Закройте Garry’s Mod перед установкой новой версии."
         );
+        ensure!(
+            !gw_platform::engine::needs_recovery(&self.hub.root),
+            "Сначала восстановите штатные файлы игры."
+        );
+        Ok(())
+    }
+    async fn upgrade(&self, api: &Api, b: &Bootstrap) -> Result<bool> {
+        ensure!(
+            !api.trust.updater_key.is_empty() && !b.updater.is_empty(),
+            "Обновление лаунчера ещё не настроено владельцем проекта."
+        );
+        let Some(update) = crate::updater::check(&self.app, api, &b.updater).await? else {
+            return Ok(false);
+        };
+        self.ready_to_upgrade()?;
         if let Some(notes) = &update.body {
             use tauri::Emitter;
             let _ = self
@@ -90,29 +112,27 @@ impl Job {
                 }
             },||{})=>r.context("Ошибка скачивания или подписи обновления.")?
         };
-        self.check()?;
+        // Steam can launch independently while the installer downloads.
+        self.ready_to_upgrade()?;
         crate::updater::install(update, bytes).context("Установка новой версии не удалась.")?;
         Ok(true)
     }
     async fn maintenance(&self, op: Operation) -> Result<String> {
         let h = self.hub.clone();
         let result = tauri::async_runtime::spawn_blocking(move || -> Result<String> {
-            let game = h.game()?;
             match op {
                 Operation::Clean => {
-                    let bytes = install::clean(&h.root, &game)?;
+                    let bytes = install::clean(&h.root, &gw_session::Trust::load()?)?;
                     Ok(format!("Освобождено {:.1} МиБ.", bytes as f64 / 1048576.0))
                 }
                 Operation::Restore | Operation::Steam => {
-                    install::restore_graphics(&h.root, &game)?;
-                    let mut prefs = h.settings.lock().clone();
-                    prefs.graphics = Default::default();
-                    h.prefs(prefs)?;
+                    gw_platform::engine::restore(&h.root, &gw_session::Trust::load()?)?;
+                    *h.recovery.lock() = Recovery::Idle;
                     if op == Operation::Steam {
-                        steam::restore(&game)?;
+                        steam::restore(&h.game()?)?;
                         Ok("В Steam запрошена проверка файлов игры.".into())
                     } else {
-                        Ok("Штатная графика и CEF восстановлены.".into())
+                        Ok("Штатные файлы игры восстановлены.".into())
                     }
                 }
                 _ => bail!("Недоступная операция."),
@@ -157,7 +177,7 @@ impl Job {
                 || !s.consent
                 || b.maintenance
                 || api.trust.manifest_keys.is_empty()
-                || s.select(&b).is_none())
+                || s.select(&b).is_none_or(|server| server.generation == 0))
         {
             return Ok(String::new());
         }
@@ -170,24 +190,22 @@ impl Job {
         ensure!(!b.maintenance, "Проводятся технические работы.");
         let game = h.game()?;
         let server = s.select(&b).context("Выберите доступный сервер.")?;
-        let early = op == Operation::Prelaunch
-            || auto && s.prelaunch && server.joinable() && server.generation > 0;
-        if early {
-            b.allow(&server.id, &game.build)?;
-            ensure!(
-                server.generation > 0,
-                "Нет подтверждённого выпуска клиента."
-            );
-        }
+        ensure!(
+            server.generation > 0,
+            "Игровые ресурсы временно недоступны."
+        );
+        let early = op == Operation::Prelaunch || auto && s.prelaunch && server.joinable();
         let menu = if joining { h.open_menu() } else { None };
-        if joining {
+        if joining || early {
             b.allow(&server.id, &game.build)?;
-            let target = target.context("Сначала выберите доступную игру.")?;
-            ensure!(
-                target.server == server.id
-                    && Some(target.event) == server.play.as_ref().map(|p| p.event),
-                "Доступная игра изменилась. Проверьте назначение и повторите вход."
-            );
+            if joining {
+                let target = target.context("Сначала выберите доступную игру.")?;
+                ensure!(
+                    target.server == server.id
+                        && Some(target.event) == server.play.as_ref().map(|p| p.event),
+                    "Доступная игра изменилась. Проверьте назначение и повторите вход."
+                );
+            }
         } else {
             ensure!(
                 b.gmod_builds
@@ -243,6 +261,18 @@ impl Job {
             None => update.execute().await?,
         };
         h.save_timing("Проверка и подготовка клиента", start);
+        self.check()?;
+        let updated = if (early || joining) && menu.is_none() {
+            let (root, game, trust) = (h.root.clone(), game.clone(), api.trust.clone());
+            let (notify, cancel) = (update.notify, update.cancel);
+            tauri::async_runtime::spawn_blocking(move || {
+                gw_platform::engine::attach_with(&root, &game, &updated, &trust, &notify, &cancel)
+                    .map(|_| updated)
+            })
+            .await??
+        } else {
+            updated
+        };
         self.check()?;
         if early {
             h.update(&self.app, progress("prelaunch", 0, 0));
@@ -324,15 +354,15 @@ impl Job {
             };
             if let Some(load) = stage {
                 session
-                    .preload(&load, menu.as_deref(), |addr| {
-                        *h.handoff.lock() = Some(addr);
+                    .preload(&load, menu.as_deref(), |_| {
+                        *h.handoff.lock() = true;
                         h.publish(&self.app);
                     })
                     .await?;
             } else if let Some(open) = &menu {
                 session
-                    .run_prepared(&open, |addr| {
-                        *h.handoff.lock() = Some(addr);
+                    .run_prepared(open, |_| {
+                        *h.handoff.lock() = true;
                         h.publish(&self.app);
                     })
                     .await?;
@@ -349,14 +379,14 @@ impl Job {
         Ok(if auto {
             String::new()
         } else {
-            format!("Проверен выпуск №{}.", updated.manifest.generation)
+            "Игровые файлы проверены.".into()
         })
     }
 }
 impl Drop for Job {
     fn drop(&mut self) {
         *self.hub.map.lock() = None;
-        *self.hub.handoff.lock() = None;
+        *self.hub.handoff.lock() = false;
         *self.hub.pinned.lock() = None;
         self.hub.view.send_modify(|v| v.state = Activity::Launcher);
         *self.hub.progress.lock() = None;
@@ -379,12 +409,14 @@ pub async fn perform(
     operation: Operation,
     target: Option<PlayTarget>,
 ) -> Reply<String> {
-    let job = Job::begin(app, state.inner().clone()).map_err(error)?;
+    let job = Job::begin(app.clone(), state.inner().clone(), operation).map_err(error)?;
     let api = account.api.read().await.clone();
     let settings = state.settings.lock().clone();
-    job.execute(api, settings, operation, target)
-        .await
-        .map_err(error)
+    let result = job.execute(api.clone(), settings, operation, target).await;
+    if gw_platform::engine::needs_recovery(&state.root) {
+        watch_game(app, state.inner().clone(), api.trust.clone());
+    }
+    result.map_err(error)
 }
 #[tauri::command]
 pub fn enter_map(state: State<'_, Arc<Hub>>) -> Reply<()> {
@@ -401,4 +433,52 @@ pub fn cancel(state: State<'_, Arc<Hub>>) {
     if let Some(token) = state.cancel.lock().as_ref() {
         token.cancel()
     }
+}
+
+pub fn watch_game(app: AppHandle, h: Arc<Hub>, trust: gw_session::Trust) {
+    if h.watching.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let result = loop {
+            let restore = {
+                // Reserve the gap between jobs before handing off to the blocking pool.
+                let active = h.cancel.lock();
+                if active.is_some() {
+                    false
+                } else {
+                    match steam::running() {
+                        Ok(true) => false,
+                        Ok(false) => {
+                            *h.recovery.lock() = Recovery::Restoring;
+                            true
+                        }
+                        Err(_) => break Recovery::Failed,
+                    }
+                }
+            };
+            if restore {
+                h.publish(&app);
+                let root = h.root.clone();
+                let t = trust.clone();
+                let restored = tauri::async_runtime::spawn_blocking(move || {
+                    gw_platform::engine::restore(&root, &t)
+                })
+                .await;
+                if matches!(restored, Ok(Ok(()))) {
+                    break Recovery::Idle;
+                }
+                if !matches!(steam::running(), Ok(true)) {
+                    break Recovery::Failed;
+                }
+                *h.recovery.lock() = Recovery::Idle;
+                h.publish(&app);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
+        h.watching
+            .store(false, std::sync::atomic::Ordering::Release);
+        *h.recovery.lock() = result;
+        h.publish(&app);
+    });
 }

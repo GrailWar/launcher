@@ -4,12 +4,13 @@ import {readFileSync} from 'node:fs'
 import {strict as assert} from 'node:assert'
 import {setImmediate as tick} from 'node:timers/promises'
 
-const root=new URL('../apps/launcher/dist/',import.meta.url)
+const root=new URL('../dist/',import.meta.url)
 const html=readFileSync(new URL('index.html',root),'utf8')
 const user={name:'Игрок',steam:'local',staff:false,scope:'launcher'}
 const seat={kind:'participant',title:'Тест <a> & GrailWar',event:7}
-const server=id=>({id,name:'Сервер '+id,state:'LOBBY',players:1,capacity:128,age:10,
-    address:'test.invalid:27015',generation:4,channel:'production'})
+const server=id=>({id,name:'Сервер '+id,state:'LOBBY',players:1,capacity:128,age:10,release:'production:4'})
+const moduleRow=(id,fields={})=>({id,name:id,description:'Test',size:100,compatible:true,enabled:false,
+  required:false,dependencies:[],conflicts:[],status:null,...fields})
 async function fixture(identity,play=null,consent=true,auto_update=false){
   const messages=[]
   const vc=new VirtualConsole()
@@ -17,10 +18,12 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   const dom=new JSDOM(html,{url:'https://launcher.test/',runScripts:'outside-only',pretendToBeVisual:true,virtualConsole:vc})
   const w=dom.window,d=w.document
   const calls=[],events={},callbacks=[]
+  const catalog=[moduleRow('base',{required:true,enabled:true}),moduleRow('extra',{dependencies:['base']})]
+  const errors={}
   const first=server('A'),second={...server('B'),play}
-  const model={settings:{server:'A',auto_update,minimize:true,consent,graphics:{dxvk:false,cef:false},limits:{connections:3,kib_per_sec:0},cache_mib:32,discord:true,interval_secs:0},
-    config:{servers:[first,second],news:[],discord:{interval_secs:45},maintenance:false,dxvk:false,cef:false,updater:''},
-    problem:null,discord:'unconfigured',activity:'launcher',label:'В лаунчере',progress:null,busy:false,version:'0.1.0'}
+  const model={recovery:'idle',settings:{server:'A',auto_update,minimize:true,consent,display:'default',graphics:{modules:{}},limits:{connections:3,kib_per_sec:0},cache_mib:32,discord:true,interval_secs:0},
+    config:{servers:[first,second],news:[],discord:{interval_secs:45},maintenance:false,updater:false},
+    problem:null,discord:'unconfigured',activity:'launcher',label:'В лаунчере',progress:null,busy:false,version:'0.2.0'}
   w.HTMLDialogElement.prototype.showModal=function(){this.open=true}
   w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'))}
   w.fetch=()=>{throw Error('Network access was not expected')}
@@ -28,11 +31,18 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
     transformCallback(fn){return callbacks.push(fn)-1},
     invoke:async(cmd,args={})=>{
       calls.push({cmd,args})
+      if(errors[cmd])throw Error(errors[cmd])
       switch(cmd){
         case 'plugin:event|listen':events[args.event]=callbacks[args.handler];return 1
         case 'profile':return identity
         case 'overview':return structuredClone(model)
-        case 'diagnostics':return {game:{build:'12345'},installed:[4,'production'],release_keys:1,updater:false}
+        case 'modules':return catalog.map(m=>({...m,enabled:m.required||(model.settings.graphics.modules[m.id]??m.enabled)}))
+        case 'diagnostics':return args.extended?{
+          game:{build:'12345',branch:'public'},installed:[4,'production'],release_keys:1,package_keys:2,updater:false,
+          timings:[['Загрузка',10]],joins:{normal:1000,menu:800,map:300,preparation:1200},
+          vulkan:[{name:'Video <device>',api:'1.4',driver:'123',supported:true,missing:[]}]
+        }:{game:true,installed:true,updater:false}
+        case 'report':return
         case 'save':model.settings=args.settings;return
         case 'perform':return ''
         case 'refresh':case 'page':return
@@ -54,7 +64,13 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   const runs=()=>calls.filter(x=>x.cmd==='perform').map(x=>x.args)
   await tick()
   const finish=()=>{w.close();assert.deepEqual(messages,[])}
-  return {d,click,calls,update,model,button,runs,first,second,finish}
+  const modules=async()=>{
+    await click('settings')
+    d.querySelector('[data-tab="modules"]').click()
+    await tick()
+    return id=>d.querySelector(`[data-module="${id}"]`)
+  }
+  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors}
 }
 for(const [u,grant] of [[null,null],[null,seat],[user,null],[user,{kind:'participant',event:0}],[user,{kind:'wrong',event:0}]]){
   const f=await fixture(u,grant)
@@ -63,6 +79,41 @@ for(const [u,grant] of [[null,null],[null,seat],[user,null],[user,{kind:'partici
   f.button().click();await tick()
   assert.equal(f.runs().length,0)
   assert(f.d.querySelector(u?'[data-action="page/games"]':'[data-action="login"]'))
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.second.release=null
+  f.model.settings.auto_update=true
+  await f.update()
+  assert(f.button().disabled)
+  assert.match(f.d.querySelector('#play-state').textContent,/ресурсы пока недоступны/)
+  assert.doesNotMatch(f.d.querySelector('#client').textContent,/Игра готова/)
+  assert(!f.d.querySelector('[data-action="prelaunch"]'))
+  await f.modules()
+  assert.match(f.d.querySelector('#module-list').textContent,/ресурсы пока недоступны/)
+  assert(!f.calls.some(c=>c.cmd==='modules'))
+  await f.click('back')
+  await f.click('reload')
+  assert.equal(f.runs().length,0)
+  f.second.release='production:1'
+  await f.update()
+  assert(!f.button().disabled)
+  assert.deepEqual(f.runs().map(x=>x.operation),['auto'])
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.model.recovery='restoring';await f.update()
+  assert(f.button().disabled)
+  f.model.recovery='failed';await f.update()
+  assert(f.button().disabled)
+  assert.match(f.d.querySelector('#play-state').textContent,/Не удалось вернуть файлы Steam/)
+  await f.click('restore')
+  await f.click('run/restore')
+  assert.equal(f.runs()[0].operation,'restore')
+  f.model.recovery='idle';await f.update()
+  assert(!f.button().disabled)
   f.finish()
 }
 for(const grant of [seat,{kind:'gm',event:0},{kind:'admin',event:0}]){
@@ -96,7 +147,8 @@ for(const grant of [seat,{kind:'gm',event:0},{kind:'admin',event:0}]){
   await f.update()
   await f.click('servers')
   const box=f.d.querySelector('#modal')
-  assert.match(box.textContent,/sleeping/)
+  assert.match(box.textContent,/Резервная сессия/)
+  assert.doesNotMatch(box.textContent,/sleeping/)
   assert.match(box.textContent,/Вечерняя игра/)
   assert.doesNotMatch(box.textContent,/Сервер [AB]|test.invalid/)
   f.first.play=null
@@ -124,10 +176,10 @@ for(const grant of [seat,{kind:'gm',event:0},{kind:'admin',event:0}]){
   await f.update()
   await f.click('play')
   assert.equal(f.runs()[1].target.event,seat.event)
-  f.model.busy=true;f.model.activity='connecting';f.model.connect='127.0.0.1:27015'
+  f.model.busy=true;f.model.activity='connecting';f.model.connect=true
   await f.update()
   await f.click('join-help')
-  assert.match(f.d.querySelector('#modal pre').textContent,/^connect 127\.0\.0\.1:27015$/)
+  assert.doesNotMatch(f.d.querySelector('#modal').textContent,/127[.]0[.]0[.]1|connect /)
   f.finish()
 }
 const stale=await fixture(user,seat,false)
@@ -140,8 +192,119 @@ stale.finish()
 const auto=await fixture(user,seat,true,true)
 await auto.update();await auto.update()
 assert.equal(auto.runs().length,1)
-auto.second.generation++;await auto.update()
+auto.second.release='production:5';await auto.update()
 assert.equal(auto.runs().length,2)
 assert(auto.runs().every(x=>x.operation==='auto'))
 auto.finish()
-console.log('Launcher DOM passed: signed out, blocked, seat, GM, admin, auto-selection, one-click, revocation, expired status, consent race, release change, prelaunch and handoff.')
+
+{
+  const f=await fixture(user,seat)
+  await f.click('diagnostics')
+  assert(!f.calls.some(x=>x.cmd==='diagnostics'&&x.args.extended))
+  assert(!f.d.querySelector('dialog').textContent.includes('Диагностика'))
+  await f.click('back')
+  const field=await f.modules()
+  const base=field('base')
+  assert(base.checked&&base.disabled)
+  const extra=field('extra')
+  assert(!extra.checked&&!extra.disabled)
+  extra.click()
+  await f.click('save')
+  assert.equal(f.model.settings.graphics.modules.extra,true)
+  assert(f.runs().some(x=>x.operation==='install'))
+  f.second.release='production:5'
+  f.catalog[1].status='Доступно обновление'
+  await f.update()
+  const refreshed=await f.modules()
+  assert(refreshed('extra').checked)
+  assert.match(f.d.querySelector('#module-list').textContent,/Доступно обновление/)
+  refreshed('extra').click()
+  await f.click('save')
+  assert.equal(f.model.settings.graphics.modules.extra,false)
+  assert.deepEqual(f.runs().map(x=>x.operation),['install','install'])
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.catalog.push(moduleRow('default',{enabled:true,description:'A <script> & B'}))
+  f.model.settings.graphics.modules.removed=false
+  await f.update()
+  const field=await f.modules()
+  assert(!f.d.querySelector('#module-list script'))
+  assert(field('default').checked)
+  field('extra').click();field('extra').click()
+  await f.click('save')
+  assert.deepEqual({...f.model.settings.graphics.modules},{removed:false})
+  assert.equal(f.runs().length,0)
+  f.catalog[2].enabled=false
+  const updated=await f.modules()
+  assert(!updated('default').checked,'unchanged defaults should follow the new release')
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.catalog.push(moduleRow('textures',{name:'Текстуры',dependencies:['extra'],conflicts:['other']}),
+    moduleRow('other',{name:'Другие текстуры'}),moduleRow('unsupported',{compatible:false,reason:'Обновите драйвер.'}))
+  const field=await f.modules()
+  assert(field('unsupported').disabled)
+  field('textures').click()
+  const problem=()=>f.d.querySelector('#module-issue').textContent
+  assert.match(problem(),/включите: extra/)
+  assert(!f.d.querySelector('.panes #module-issue'))
+  f.d.querySelector('[data-tab="general"]').click()
+  assert(f.d.querySelector('#module-issue').hidden)
+  await f.click('save')
+  assert(!f.d.querySelector('#module-issue').hidden)
+  assert(!f.calls.some(c=>c.cmd==='save'))
+  field('extra').click()
+  assert.equal(problem(),'')
+  field('other').click()
+  assert.match(problem(),/несовместим.*Другие текстуры/)
+  await f.click('save')
+  assert(!f.calls.some(c=>c.cmd==='save'))
+  field('other').click()
+  f.errors.save='Состав модулей изменился. internal-test-value'
+  await f.click('save')
+  assert.match(f.d.querySelector('#form-error').textContent,/выбор модулей/)
+  assert(!f.d.body.textContent.includes('internal-test-value'))
+  assert.equal(f.runs().length,0)
+  delete f.errors.save
+  await f.click('save')
+  assert.deepEqual({...f.model.settings.graphics.modules},{textures:true,extra:true})
+  f.model.menu=true;await f.update()
+  const locked=await f.modules()
+  assert(locked('extra').disabled&&locked('textures').disabled)
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.errors.perform='Runtime: SHA-256 https://test.invalid/api/v1/client/session internal-test-value stack trace'
+  await f.click('play')
+  assert.match(f.d.querySelector('#toast').textContent,/Не удалось/)
+  await f.click('diagnostics')
+  assert.doesNotMatch(f.d.body.textContent,/Runtime|SHA-256|test.invalid|internal-test-value|stack trace|Диагностика|Подписи выпусков|production:4/)
+  assert(!f.d.querySelector('[data-action="report"]'))
+  f.finish()
+}
+{
+  const f=await fixture({...user,staff:true},seat)
+  await f.click('diagnostics')
+  assert(f.calls.some(x=>x.cmd==='diagnostics'&&x.args.extended))
+  const modal=f.d.querySelector('dialog')
+  assert.match(modal.textContent,/Подписи модулей/)
+  assert.match(modal.textContent,/12345 · public/)
+  assert.match(modal.textContent,/Меньше на 70,0%/)
+  assert.match(modal.textContent,/Video <device>/)
+  assert(!modal.querySelector('device'))
+  await f.click('report')
+  f.d.querySelector('#issue').value='graphics'
+  await f.click('send')
+  assert.deepEqual({...f.calls.find(x=>x.cmd==='report').args},{code:'graphics'})
+  f.errors.diagnostics='Недостаточно прав. internal-test-value'
+  await f.click('diagnostics')
+  assert(!modal.open)
+  assert.match(f.d.querySelector('#toast').textContent,/недостаточно прав/i)
+  assert(!f.d.body.textContent.includes('internal-test-value'))
+  f.finish()
+}
+console.log('Launcher DOM passed: authorization, server grants, revocation, consent, update, handoff, recovery, module preferences, dependencies, conflicts, staff diagnostics and player privacy.')

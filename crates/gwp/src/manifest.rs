@@ -50,6 +50,8 @@ pub struct Entry {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Package {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<Module>,
     pub id: String,
     pub title: String,
     pub category: String,
@@ -79,6 +81,15 @@ impl Package {
                 && (1..=150000).contains(&self.files.len()),
             "invalid package size"
         );
+        if let Some(meta) = &self.module {
+            meta.validate(&self.id, &self.category, &self.files)?;
+            ensure!(
+                self.title == meta.name
+                    && self.dependencies == meta.dependencies
+                    && self.parts.len() == 1,
+                "inconsistent module"
+            );
+        }
         let mut slots = BTreeSet::new();
         for p in &self.parts {
             p.asset.validate()?;
@@ -104,7 +115,11 @@ impl Package {
             if e.path.ends_with(".lua") {
                 client_script(&e.path)?
             } else {
-                ensure!(asset_allowed(&e.path), "unsupported entry {}", e.path)
+                ensure!(
+                    (self.native() && native_path(&e.path)) || asset_allowed(&e.path),
+                    "unsupported entry {}",
+                    e.path
+                )
             }
             ensure!(
                 e.slots.len() as u64 == e.size.div_ceil(BLOCK_SIZE as u64).max(1),
@@ -163,10 +178,25 @@ impl Manifest {
         );
         let mut ids = BTreeSet::new();
         let mut paths = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        let mut directories = BTreeSet::new();
+        let mut native = BTreeSet::new();
+        let (mut parts, mut blocks) = (0, 0);
         for p in &self.packages {
             p.validate()?;
             ensure!(ids.insert(&p.id), "duplicate package");
+            parts += p.parts.len();
+            if let Some(meta) = &p.module {
+                directories.extend(meta.directories.iter().cloned());
+            }
             for f in &p.files {
+                blocks += f.slots.len();
+                ensure!(parts <= 1024 && blocks <= 300000, "manifest exceeds limits");
+                ensure!(
+                    !p.native() || native.insert(&f.path),
+                    "native file conflict"
+                );
+                files.insert(f.path.as_str());
                 ensure!(
                     paths.insert((&f.path, p.priority)),
                     "same priority conflict: {}",
@@ -180,6 +210,7 @@ impl Manifest {
                 }
             }
         }
+        validate_layout(files, &directories.into_iter().collect::<Vec<_>>())?;
         let mut ready = BTreeSet::new();
         while ready.len() < ids.len() {
             let before = ready.len();
@@ -207,6 +238,7 @@ impl Manifest {
             for f in &c.files {
                 ensure!(
                     checked_path(&f.target)? == f.target
+                        && !native.contains(&f.target)
                         && targets.insert(&f.target)
                         && f.original.as_deref().is_none_or(is_hash),
                     "invalid component path"

@@ -1,6 +1,22 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::{io::AsyncReadExt, net::TcpListener};
+use tokio::{
+    io::AsyncReadExt,
+    net::{TcpListener, TcpStream},
+};
+
+async fn request_headers(stream: &mut TcpStream) -> String {
+    let mut buffer = [0; 4096];
+    let mut used = 0;
+    loop {
+        let n = stream.read(&mut buffer[used..]).await.unwrap();
+        assert!(n > 0, "missing or oversized request headers");
+        used += n;
+        if buffer[..used].ends_with(b"\r\n\r\n") {
+            return String::from_utf8_lossy(&buffer[..used]).to_ascii_lowercase();
+        }
+    }
+}
 
 async fn exercise(interrupt: bool, resume: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -11,9 +27,7 @@ async fn exercise(interrupt: bool, resume: bool) -> Result<()> {
     let task = tokio::spawn(async move {
         for _ in 0..if interrupt { 2 } else { 1 } {
             let (mut conn, _) = listener.accept().await.unwrap();
-            let mut buf = [0; 2048];
-            let n = conn.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            let request = request_headers(&mut conn).await;
             let i = server_count.fetch_add(1, Ordering::SeqCst);
             let reply = if i == 0 && interrupt {
                 "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"
@@ -60,6 +74,144 @@ async fn interruption_and_range() -> Result<()> {
 #[tokio::test]
 async fn ignored_range_restarts() -> Result<()> {
     exercise(false, false).await
+}
+
+#[tokio::test]
+async fn cancel_during_request_leaves_partial_for_next_launch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sha = gwp::digest("abcdef");
+    let partial = dir.path().join(format!("{sha}.gwp.partial"));
+    let complete = dir.path().join(format!("{sha}.gwp"));
+    fs::write(&partial, b"abc").await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let asset = Asset {
+        sha256: sha,
+        size: 6,
+        urls: vec![format!("http://{}/content/one.gwp", listener.local_addr()?)],
+    };
+    let jobs = [(asset, "gwp".into())];
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut client, _) = listener.accept().await.unwrap();
+            assert!(
+                request_headers(&mut client)
+                    .await
+                    .contains("range: bytes=3-")
+            );
+            if attempt == 0 {
+                stop.cancel();
+            } else {
+                client.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef").await.unwrap();
+            }
+        }
+    });
+    let download =
+        |signal| Downloader::new(dir.path(), Limits::default(), &[], Arc::new(|_| {}), signal);
+    let stopped = download(cancel)?.fetch(&jobs).await.unwrap_err();
+    assert!(stopped.to_string().contains("приостановлена"));
+    assert_eq!(fs::read(&partial).await?, b"abc");
+    assert!(!complete.exists());
+    download(CancellationToken::new())?.fetch(&jobs).await?;
+    server.await?;
+    assert_eq!(fs::read(complete).await?, b"abcdef");
+    assert!(!partial.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_release_preserves_previous_object_and_resumable_bytes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let original = dir.path().join(format!("{}.gwp", gwp::digest("working")));
+    fs::write(&original, b"working").await?;
+    let sha = gwp::digest("update");
+    let partial = dir.path().join(format!("{sha}.gwp.partial"));
+    fs::write(&partial, b"up").await?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let asset = Asset {
+        sha256: sha.clone(),
+        size: 6,
+        urls: vec![format!(
+            "http://{}/content/updated.gwp",
+            listener.local_addr()?
+        )],
+    };
+    let task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut client, _) = listener.accept().await.unwrap();
+            assert!(
+                request_headers(&mut client)
+                    .await
+                    .contains("range: bytes=2-")
+            );
+            client
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let d = Downloader::new(
+        dir.path(),
+        Limits::default(),
+        &[],
+        Arc::new(|_| {}),
+        CancellationToken::new(),
+    )?;
+    let failure = d.fetch(&[(asset, "gwp".into())]).await.unwrap_err();
+    assert!(failure.to_string().contains("временно недоступны"));
+    task.await?;
+    assert_eq!(fs::read(original).await?, b"working");
+    assert_eq!(fs::read(partial).await?, b"up");
+    assert!(!dir.path().join(format!("{sha}.gwp")).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn replaced_release_does_not_overwrite_on_digest_mismatch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let sha = gwp::digest("before");
+    let target = dir.path().join(format!("{sha}.gwp"));
+    fs::write(&target, b"before").await?;
+    let asset = Asset {
+        sha256: sha.clone(),
+        size: 6,
+        urls: vec![format!(
+            "http://{}/content/resource.gwp",
+            listener.local_addr()?
+        )],
+    };
+    let task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut client, _) = listener.accept().await.unwrap();
+            assert!(
+                request_headers(&mut client)
+                    .await
+                    .starts_with("get /content/resource.gwp ")
+            );
+            client
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nafter!",
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let d = Downloader::new(
+        dir.path(),
+        Limits::default(),
+        &[],
+        Arc::new(|_| {}),
+        CancellationToken::new(),
+    )?;
+    assert!(d.fetch(&[(asset, "gwp".into())]).await.is_err());
+    task.await?;
+    assert_eq!(fs::read(target).await?, b"before");
+    assert!(!dir.path().join(format!("{sha}.gwp.partial")).exists());
+    Ok(())
 }
 #[test]
 fn disk_and_origins() {

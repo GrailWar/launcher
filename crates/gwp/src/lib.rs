@@ -1,6 +1,8 @@
-//! One GWP implementation for the CLI, Publisher, installer and in-process VFS.
+//! Shared GWP format, local editor operations, installer and in-process VFS.
 mod format;
 mod manifest;
+mod modules;
+pub use modules::*;
 mod paths;
 mod public_config;
 mod reader;

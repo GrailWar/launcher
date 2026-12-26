@@ -2,6 +2,10 @@
 //! that is hashed for the package, including duplicate or escaped JSON keys.
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+
+// Each configuration fits into a single authenticated block.
+pub(crate) const MAX_BYTES: u64 = 1024 * 1024;
+
 struct Public;
 struct Check;
 fn restricted_key(key: &str) -> bool {
@@ -20,6 +24,7 @@ fn restricted_key(key: &str) -> bool {
         "privatekey",
         "database",
         "signingkey",
+        "signingseed",
         "contentkeys",
         "encryptionkey",
         "accesstoken",
@@ -67,8 +72,13 @@ impl<'de> Visitor<'de> for Check {
         f.write_str("public client settings")
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Public, A::Error> {
+        // A Bridge configuration uses a generic Key field. Ordinary key bindings are valid.
+        let (mut origin, mut server, mut key) = (false, false, false);
         while let Some(k) = map.next_key::<String>()? {
-            if restricted_key(&k) || restricted_text(&k) {
+            origin |= k.eq_ignore_ascii_case("origin");
+            server |= k.eq_ignore_ascii_case("server");
+            key |= k.eq_ignore_ascii_case("key");
+            if (origin && server && key) || restricted_key(&k) || restricted_text(&k) {
                 return Err(A::Error::custom("private setting"));
             }
             map.next_value::<Public>()?;
@@ -103,5 +113,5 @@ impl<'de> Visitor<'de> for Check {
 }
 
 pub(crate) fn validate(data: &[u8]) -> bool {
-    serde_json::from_slice::<Public>(data).is_ok()
+    data.len() as u64 <= MAX_BYTES && serde_json::from_slice::<Public>(data).is_ok()
 }

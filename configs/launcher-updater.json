@@ -1,1 +1,1 @@
-{"bundle":{"createUpdaterArtifacts":true},"plugins":{"updater":{"requireSignedVersion":true}}}
+{"bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"requireSignedVersion":true}}}

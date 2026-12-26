@@ -1,4 +1,5 @@
 use crate::identity::{Device, random_id};
+use crate::install::Installed;
 use anyhow::{Context, Result, bail, ensure};
 use gw_session::{Trust, VERSION, seal, unseal};
 use gwp::{Envelope, Manifest, digest};
@@ -6,7 +7,6 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -78,8 +78,6 @@ pub struct Bootstrap {
     pub news: Vec<Post>,
     pub discord: gw_presence::Config,
     pub maintenance: bool,
-    pub dxvk: bool,
-    pub cef: bool,
     pub gmod_builds: Option<Vec<String>>,
     pub disabled: Option<Vec<String>>,
     pub updater: String,
@@ -151,6 +149,15 @@ pub struct Api {
     token: Zeroizing<String>,
     root: PathBuf,
     scope: String,
+    legacy_publisher: bool,
+}
+// Old clients sealed just a token. Only a successful /me response can migrate
+// an unscoped token into a permanent offline Publisher login.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum LocalLogin {
+    Scoped { scope: String, token: String },
+    Legacy(String),
 }
 #[derive(Clone)]
 pub struct Pending {
@@ -204,22 +211,18 @@ pub async fn checked(response: Response, max: usize) -> Result<Vec<u8>> {
 }
 impl Api {
     pub fn new(root: &Path, scope: &str) -> Result<Self> {
-        ensure!(
-            matches!(scope, "launcher" | "publisher" | "builder"),
-            "invalid scope"
-        );
+        ensure!(matches!(scope, "launcher" | "publisher"), "invalid scope");
         let trust = Trust::load()?;
         let path = root.join(format!("{scope}.bin"));
-        let token = if scope == "builder" {
-            std::env::var("GW_BUILDER_TOKEN").unwrap_or_default()
-        } else if path.exists() {
-            unseal::<String>(&path).unwrap_or_default()
-        } else {
-            String::new()
+        let (token, legacy_publisher) = match unseal::<LocalLogin>(&path) {
+            Ok(LocalLogin::Scoped {
+                scope: saved,
+                token,
+            }) if saved == scope && gwp::is_hash(&token) => (token, false),
+            Ok(LocalLogin::Legacy(token)) if gwp::is_hash(&token) => (token, scope == "publisher"),
+            _ => (String::new(), false),
         };
         let builder = Client::builder();
-        #[cfg(test)]
-        let builder = crate::loopback::loopback_tls!(builder);
         Ok(Self {
             http: builder
                 .https_only(true)
@@ -232,13 +235,43 @@ impl Api {
             token: Zeroizing::new(token),
             root: root.to_path_buf(),
             scope: scope.into(),
+            legacy_publisher,
         })
     }
     pub fn logged_in(&self) -> bool {
-        !self.token.is_empty()
+        !self.token.is_empty() && !self.legacy_publisher
     }
-    pub fn credential(&self) -> &str {
-        &self.token
+    pub async fn resume_publisher(&mut self) -> Result<bool> {
+        ensure!(self.scope == "publisher", "Неверная область авторизации.");
+        if self.legacy_publisher {
+            let profile = self.me().await.context(
+                "Для переноса старой сессии один раз подключитесь к сайту или войдите заново.",
+            )?;
+            self.save_login(&profile)?;
+        }
+        Ok(self.logged_in())
+    }
+    fn save_login(&mut self, profile: &Profile) -> Result<()> {
+        ensure!(
+            profile.scope == self.scope
+                && (self.scope != "publisher" || profile.staff)
+                && gwp::is_hash(&self.token),
+            "Нет подтверждённого доступа к приложению."
+        );
+        #[derive(Serialize)]
+        struct Login<'a> {
+            scope: &'a str,
+            token: &'a str,
+        }
+        seal(
+            &self.root.join(format!("{}.bin", self.scope)),
+            &Login {
+                scope: &self.scope,
+                token: &self.token,
+            },
+        )?;
+        self.legacy_publisher = false;
+        Ok(())
     }
     fn url(&self, path: &str) -> String {
         format!("{}/api/v1/client/{path}", self.trust.origin)
@@ -262,7 +295,7 @@ impl Api {
         serde_json::from_slice(&b).context("Сайт вернул несовместимый ответ.")
     }
     pub fn account_key(&self) -> String {
-        gwp::digest(self.credential())
+        gwp::digest(self.token.as_bytes())
     }
     fn server_request(&self, endpoint: &str) -> RequestBuilder {
         if self.logged_in() && self.scope == "launcher" {
@@ -314,24 +347,40 @@ impl Api {
         if v.pending {
             return Ok(None);
         }
-        self.token = Zeroizing::new(
+        let mut candidate = self.clone();
+        candidate.token = Zeroizing::new(
             v.token
                 .filter(|t| gwp::is_hash(t))
                 .context("Нет токена входа.")?,
         );
-        let profile = self.me().await?;
-        seal(&self.root.join(format!("{}.bin", self.scope)), &*self.token)?;
+        let profile = candidate.me().await?;
+        candidate.save_login(&profile)?;
+        *self = candidate;
         Ok(Some(profile))
     }
     pub async fn me(&self) -> Result<Profile> {
-        ensure!(self.logged_in(), "Войдите через Steam.");
+        ensure!(!self.token.is_empty(), "Войдите через Steam.");
         let v: Profile = self.json(self.get("me")).await?;
         ensure!(v.scope == self.scope, "Неверная область авторизации.");
         ensure!(
             v.scope != "publisher" || v.staff,
-            "Публиковать контент могут только администраторы GrailWar."
+            "Для доступа к Publisher обратитесь к владельцу проекта."
         );
         Ok(v)
+    }
+    /// Delete only this application's local login, including when the site is offline.
+    pub fn forget_login(&mut self) -> Result<()> {
+        let p = self.root.join(format!("{}.bin", self.scope));
+        if let Err(e) = std::fs::remove_file(p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).context(
+                "Не удалось удалить локальную сессию. Проверьте права на папку приложения.",
+            );
+        }
+        self.token = Zeroizing::new(String::new());
+        self.legacy_publisher = false;
+        Ok(())
     }
     pub async fn logout(&mut self) -> Result<()> {
         let response = self
@@ -339,11 +388,7 @@ impl Api {
             .timeout(Duration::from_secs(5))
             .send()
             .await;
-        self.token = Zeroizing::new(String::new());
-        let p = self.root.join(format!("{}.bin", self.scope));
-        if p.exists() {
-            std::fs::remove_file(p)?;
-        }
+        self.forget_login()?;
         if let Ok(r) = &response
             && r.status() == StatusCode::UNAUTHORIZED
         {
@@ -364,20 +409,16 @@ impl Api {
         let r: Reply = self.json(self.post("device").json(device)).await?;
         Ok(r.device)
     }
-    pub async fn manifest(
-        &self,
-        channel: &str,
-        generation: Option<u64>,
-    ) -> Result<Option<(Envelope, Manifest)>> {
+    pub async fn manifest(&self, channel: &str) -> Result<Option<(Envelope, Manifest)>> {
         ensure!(
             matches!(channel, "development" | "testing" | "production"),
             "Неизвестный канал."
         );
-        let mut req = self.get("manifest").query(&[("channel", channel)]);
-        if let Some(n) = generation {
-            req = req.query(&[("generation", n)])
-        }
-        let r = req.send().await?;
+        let r = self
+            .get("manifest")
+            .query(&[("channel", channel)])
+            .send()
+            .await?;
         if r.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -388,23 +429,26 @@ impl Api {
             "В сборке отсутствует доверенный ключ выпусков GrailWar."
         );
         let m = env
-            .verify(&keys, channel, generation.unwrap_or(1))
+            .verify(&keys, channel, 1)
             .context("Проверка подписи манифеста не пройдена.")?;
-        if let Some(n) = generation {
-            ensure!(m.generation == n, "Получена другая версия.")
-        }
         Ok(Some((env, m)))
     }
     pub async fn begin(
         &self,
         server: &Server,
         device: &str,
-        m: &Manifest,
-        env: &Envelope,
+        installed: &Installed,
         build: &str,
-        components: &BTreeMap<String, String>,
     ) -> Result<Launch> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
+        let body = Self::gate_request(server, device, installed, build)?;
+        self.json(self.post("session").json(&body)).await
+    }
+    pub(crate) fn gate_request(
+        server: &Server,
+        device: &str,
+        installed: &Installed,
+        build: &str,
+    ) -> Result<serde_json::Value> {
         ensure!(
             server.joinable(),
             "На выбранном сервере нет подтверждённой игры или назначения."
@@ -414,11 +458,15 @@ impl Api {
             .as_ref()
             .context("Нет допуска к серверу.")?
             .event;
-        let hash = digest(STANDARD.decode(&env.payload)?);
-        self.json(self.post("session").json(&json!({
-            "device":device,"server":server.id,"event":event,"channel":m.channel,"generation":m.generation,
-            "manifest":hash,"launcher":VERSION,"runtime":m.runtime,"build":build,"components":components
-        }))).await
+        let m = &installed.manifest;
+        let mut body = installed.selection.request(m, device, build);
+        body["server"] = json!(server.id);
+        body["event"] = event.into();
+        body["launcher"] = VERSION.into();
+        body["runtime"] = json!(m.runtime);
+        body["build"] = build.into();
+        body["components"] = json!(installed.components);
+        Ok(body)
     }
     pub async fn heartbeat(&self, id: &str) -> Result<Heartbeat> {
         self.json(
@@ -451,4 +499,70 @@ impl Api {
         .await?;
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn publisher_dpapi_reopen_without_network() -> Result<()> {
+    use futures_util::FutureExt;
+    use std::fs;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let file = root.join("publisher.bin");
+    let token = random_id();
+    let profile = Profile {
+        scope: "publisher".into(),
+        staff: true,
+        steam: "76561198000000432".into(),
+        name: "Test".into(),
+    };
+    let mut first = Api::new(root, "publisher")?;
+    assert!(!first.logged_in());
+    first.token = Zeroizing::new(token.clone());
+    assert!(
+        first
+            .save_login(&Profile {
+                staff: false,
+                ..profile.clone()
+            })
+            .is_err()
+    );
+    assert!(
+        first
+            .save_login(&Profile {
+                scope: "launcher".into(),
+                ..profile.clone()
+            })
+            .is_err()
+    );
+    assert!(!file.exists());
+    first.save_login(&profile)?;
+    drop(first);
+    let mut protected = fs::read(&file)?;
+    assert!(
+        !protected
+            .windows(token.len())
+            .any(|v| v == token.as_bytes())
+    );
+    let mut reopened = Api::new(root, "publisher")?;
+    // Must complete on the first poll, without even a Tokio network runtime.
+    assert!(reopened.resume_publisher().now_or_never().unwrap()?);
+    assert_eq!(reopened.account_key(), digest(&token));
+    fs::copy(&file, root.join("launcher.bin"))?;
+    assert!(!Api::new(root, "launcher")?.logged_in());
+    reopened.forget_login()?;
+    assert!(!reopened.logged_in() && !file.exists());
+    assert!(!Api::new(root, "publisher")?.logged_in());
+    let end = protected.len() - 1;
+    protected[end] ^= 0x80;
+    fs::write(&file, protected)?;
+    assert!(!Api::new(root, "publisher")?.logged_in());
+    seal(&file, &token)?;
+    let mut old = Api::new(root, "publisher")?;
+    assert!(old.legacy_publisher && !old.logged_in());
+    old.save_login(&profile)?;
+    assert!(Api::new(root, "publisher")?.logged_in());
+    seal(&root.join("launcher.bin"), &token)?;
+    assert!(Api::new(root, "launcher")?.logged_in());
+    Ok(())
 }

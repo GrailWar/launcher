@@ -4,6 +4,7 @@ use crate::{
     api::{Api, Launch, Server},
     identity::random_id,
     install::Installed,
+    standby::Menu,
     steam::{self, Game},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -81,6 +82,13 @@ impl Admission {
             State::Connecting
         }
     }
+    fn closed(&self) -> Result<()> {
+        ensure!(
+            matches!(self.state(), State::Playing { .. }),
+            "Игра закрылась до входа на сервер."
+        );
+        Ok(())
+    }
 }
 pub struct GameSession<'a> {
     pub api: &'a Api,
@@ -96,12 +104,12 @@ pub struct GameSession<'a> {
 }
 impl GameSession<'_> {
     pub async fn run(&self) -> Result<()> {
-        self.run_with(steam::play).await
+        self.run_mode(None, None, |_| {}).await
     }
     pub async fn preload(
         &self,
         stage: &MapLoad,
-        menu: Option<&crate::standby::Menu>,
+        menu: Option<&Menu>,
         sent: impl FnOnce(std::net::SocketAddr),
     ) -> Result<()> {
         ensure!(
@@ -112,70 +120,48 @@ impl GameSession<'_> {
                 .any(|p| p.starts_with("maps/") && p.ends_with(".bsp")),
             "В подписанном GWP нет карты maps/*.bsp. Доступен обычный вход."
         );
+        self.run_mode(Some(stage), menu, sent).await
+    }
+    pub async fn run_prepared(
+        &self,
+        menu: &Menu,
+        sent: impl FnOnce(std::net::SocketAddr),
+    ) -> Result<()> {
+        self.run_mode(None, Some(menu), sent).await
+    }
+    async fn run_mode(
+        &self,
+        stage: Option<&MapLoad>,
+        menu: Option<&Menu>,
+        sent: impl FnOnce(std::net::SocketAddr),
+    ) -> Result<()> {
+        ensure!(!self.cancel.is_cancelled(), "Запуск отменён.");
         if let Some(open) = menu {
             open.validate(self.game, self.api, self.server)?;
             ensure!(
                 open.manifest() == self.installed.envelope_id,
-                "Изменился выпуск карты."
+                "Изменился выпуск клиента."
             );
         }
-        self.run_mode(Some(stage), |game, addr| {
-            if let Some(open) = menu {
-                open.connect(addr)?;
-                sent(addr);
-                Ok(())
-            } else {
-                steam::play_map(game, addr)
-            }
-        })
-        .await
-    }
-    pub async fn run_prepared(
-        &self,
-        menu: &crate::standby::Menu,
-        sent: impl FnOnce(std::net::SocketAddr),
-    ) -> Result<()> {
-        menu.validate(self.game, self.api, self.server)?;
-        ensure!(
-            menu.manifest() == self.installed.envelope_id,
-            "Изменился выпуск клиента."
-        );
-        self.run_with(|_, addr| {
-            menu.connect(addr)?;
-            sent(addr);
-            Ok(())
-        })
-        .await
-    }
-    pub(crate) async fn run_with(
-        &self,
-        launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
-    ) -> Result<()> {
-        self.run_mode(None, launch_game).await
-    }
-    pub(crate) async fn run_mode(
-        &self,
-        stage: Option<&MapLoad>,
-        launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
-    ) -> Result<()> {
-        let addresses = steam::resolve(&self.server.address).await?;
+        let addresses = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => bail!("Запуск отменён."),
+            result = steam::resolve(&self.server.address) => result?,
+        };
+        // Once the request has been sent, keep its ID so that even a
+        // cancellation during admission can revoke the newly issued ticket.
+        ensure!(!self.cancel.is_cancelled(), "Запуск отменён.");
         let launch = self
             .api
-            .begin(
-                self.server,
-                self.device,
-                &self.installed.manifest,
-                &self.installed.envelope,
-                &self.game.build,
-                &self.installed.components,
-            )
+            .begin(self.server, self.device, self.installed, &self.game.build)
             .await?;
         let id = launch.id.clone();
         let cancelled = self.cancel.clone();
         self.presence.send_modify(|p| p.state = State::Connecting);
         let result = tokio::select! {
+            biased;
             _=cancelled.cancelled()=>Ok(()),
-            r=self.bridge(launch,addresses,launch_game,stage)=>r
+            r=self.bridge(launch,addresses,stage,menu,sent)=>r
         };
         self.presence.send_modify(|p| p.state = State::Launcher);
         let _ = tokio::fs::remove_file(self.root.join(TICKET)).await;
@@ -187,11 +173,13 @@ impl GameSession<'_> {
         &self,
         launch: Launch,
         addresses: Vec<std::net::SocketAddr>,
-        launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
         stage: Option<&MapLoad>,
+        menu: Option<&Menu>,
+        sent: impl FnOnce(std::net::SocketAddr),
     ) -> Result<()> {
         use tokio::net::windows::named_pipe::ServerOptions;
         let ticket = Ticket {
+            modules: self.installed.selection.modules.clone(),
             preload_map: stage.is_some(),
             id: launch.id,
             ticket: launch.ticket,
@@ -230,22 +218,37 @@ impl GameSession<'_> {
             .await
             .context("Игровой сервер не получил допуск.")??;
         }
+        ensure!(!self.cancel.is_cancelled(), "Запуск отменён.");
+        ticket.validate()?;
         seal(&self.root.join(TICKET), &ticket)?;
         let id = ticket.id.clone();
         let expires = ticket.expires;
         drop(ticket);
-        launch_game(self.game, addresses[0])?;
+        if let Some(open) = menu {
+            open.connect(self.game, addresses[0], &self.cancel)?;
+            sent(addresses[0]);
+        } else {
+            steam::play(self.game, addresses[0], stage.is_some(), &self.cancel)?;
+        }
+        let startup = crate::standby::startup_guard(self.game, menu);
+        tokio::pin!(startup);
         let mut state = Admission::default();
         let mut released = stage.is_none();
-        let mut deadline = Instant::now() + Duration::from_secs(expires.saturating_sub(now()));
+        let expiration = Instant::now() + Duration::from_secs(expires.saturating_sub(now()));
+        let mut deadline = expiration;
         let mut connected = false;
         let mut seen = Instant::now();
         let mut next = Instant::now() + Duration::from_secs(15);
+        let mut world_ready = self.world_ready;
         loop {
             if !matches!(state.state(), State::Playing { .. }) {
                 ensure!(now() < expires, "Истёк срок подключения. Повторите запуск.")
             }
             tokio::select! {
+                stopped = &mut startup, if !connected => return stopped,
+                _=tokio::time::sleep_until(expiration), if released && !matches!(state.state(), State::Playing { .. }) => {
+                    bail!("Истёк срок подключения. Повторите запуск.");
+                }
                 _=tokio::time::sleep_until(deadline), if !released => {
                     bail!("Время подготовки истекло. Закройте GMod и повторите вход.");
                 }
@@ -259,10 +262,7 @@ impl GameSession<'_> {
                     if !connected {pipe.connect().await?;connected=true;}
                     pipe.read_u8().await
                 }=>{
-                    let Ok(code)=signal else{
-                        if state.world{return Ok(())}
-                        bail!("Runtime завершился до входа на сервер.")
-                    };
+                    let Ok(code)=signal else { return state.closed() };
                     if let Some(load)=stage {
                         match code {
                             b'M' if state.runtime && !released => {
@@ -275,10 +275,9 @@ impl GameSession<'_> {
                             _=>{}
                         }
                     }
-                    if !state.byte(code)?{return Ok(())}
+                    if !state.byte(code)?{return state.closed()}
                     if state.runtime{let _=tokio::fs::remove_file(self.root.join(TICKET)).await;}
                     if state.world{
-                        if let Some(mark)=self.world_ready {mark();}
                         next=Instant::now();
                     }
                 }
@@ -298,6 +297,11 @@ impl GameSession<'_> {
                     }
                 }
             }
+            if matches!(state.state(), State::Playing { .. })
+                && let Some(mark) = world_ready.take()
+            {
+                mark();
+            }
             self.presence.send_if_modified(|view| {
                 if view.state == state.state() {
                     false
@@ -313,8 +317,9 @@ impl GameSession<'_> {
         &self,
         _launch: Launch,
         _addresses: Vec<std::net::SocketAddr>,
-        _launch_game: impl FnOnce(&Game, std::net::SocketAddr) -> Result<()>,
         _stage: Option<&MapLoad>,
+        _menu: Option<&Menu>,
+        _sent: impl FnOnce(std::net::SocketAddr),
     ) -> Result<()> {
         bail!("Windows required")
     }
@@ -325,12 +330,16 @@ mod tests {
     #[test]
     fn world_requires_both_signals() {
         let mut a = Admission::default();
+        assert!(a.closed().is_err());
         assert!(a.byte(b'W').is_err());
         a.byte(b'R').unwrap();
+        assert!(a.closed().is_err());
         a.byte(b'W').unwrap();
         assert_eq!(a.state(), State::Connecting);
+        assert!(a.closed().is_err());
         a.server = 123;
         assert_eq!(a.state(), State::Playing { started: 123 });
+        assert!(a.closed().is_ok());
         assert!(!a.byte(b'X').unwrap());
         let b = Admission {
             server: 123,

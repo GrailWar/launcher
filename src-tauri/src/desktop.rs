@@ -1,4 +1,4 @@
-//! Small, local Tauri command surface shared by both desktop apps.
+//! Launcher account, file dialog and trusted site navigation commands.
 use gw_platform::api::{Api, Pairing, Pending, Profile};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};

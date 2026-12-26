@@ -5,9 +5,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(from = "StoredGraphics")]
 pub struct Graphics {
-    pub dxvk: bool,
-    pub cef: bool,
+    pub modules: BTreeMap<String, bool>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredGraphics {
+    modules: Option<BTreeMap<String, bool>>,
+    dxvk: Option<bool>,
+    cef: Option<bool>,
+}
+impl From<StoredGraphics> for Graphics {
+    fn from(old: StoredGraphics) -> Self {
+        // Migrate explicit choices from pre-module settings once. The signed
+        // manifest still determines which packages can actually be disabled.
+        let modules = old.modules.unwrap_or_else(|| {
+            [("grailwar-vulkan", old.dxvk), ("grailwar-cef", old.cef)]
+                .into_iter()
+                .filter_map(|(id, enabled)| Some((id.into(), enabled?)))
+                .collect()
+        });
+        Self { modules }
+    }
 }
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct Adapter {
@@ -129,109 +149,102 @@ pub fn probe() -> Result<Vec<Adapter>> {
     anyhow::bail!("Windows required")
 }
 
-pub fn target_ok(kind: &str, target: &str) -> bool {
-    if !gwp::checked_path(target).is_ok_and(|p| p == target) {
-        return false;
-    }
-    match kind {
-        "runtime" => target == "garrysmod/lua/bin/gmcl_grailwar_win64.dll",
-        "dxvk" => target == "bin/win64/d3d9.dll",
-        "cef" => target.strip_prefix("bin/win64/").is_some_and(|s| {
-            matches!(
-                s,
-                "libcef.dll"
-                    | "chrome_elf.dll"
-                    | "libegl.dll"
-                    | "libglesv2.dll"
-                    | "icudtl.dat"
-                    | "snapshot_blob.bin"
-                    | "v8_context_snapshot.bin"
-                    | "resources.pak"
-                    | "chrome_100_percent.pak"
-                    | "chrome_200_percent.pak"
-                    | "html_chromium.dll"
-                    | "cef.pak"
-                    | "cef_100_percent.pak"
-                    | "cef_200_percent.pak"
-                    | "cef_extensions.pak"
-                    | "devtools_resources.pak"
-            ) || (s.starts_with("locales/") && s.ends_with(".pak") && s.matches('/').count() == 1)
-        }),
-        _ => false,
-    }
-}
 pub fn allowed_target(s: &str) -> bool {
-    ["runtime", "dxvk", "cef"]
-        .into_iter()
-        .any(|k| target_ok(k, s))
+    gwp::native_path(s)
 }
 pub type Selected = BTreeMap<String, ComponentFile>;
-pub fn select(
-    m: &Manifest,
-    b: &Bootstrap,
+/// Probe once for the complete selection, including modules still disabled in settings.
+pub fn hardware_support(m: &Manifest) -> bool {
+    !m.packages.iter().any(needs_vulkan)
+        || probe().is_ok_and(|devices| devices.iter().any(|a| a.supported))
+}
+fn needs_vulkan(pkg: &gwp::Package) -> bool {
+    pkg.module
+        .as_ref()
+        .is_some_and(|v| v.capabilities.iter().any(|c| c == "vulkan14"))
+}
+pub fn compatibility(
+    pkg: &gwp::Package,
+    boot: &Bootstrap,
     game: &Game,
-    preferences: &Graphics,
-) -> Result<Selected> {
+    hardware: bool,
+) -> Result<()> {
+    ensure!(
+        boot.gmod_builds
+            .as_ref()
+            .is_some_and(|builds| builds.contains(&game.build))
+            && pkg
+                .module
+                .as_ref()
+                .is_none_or(|m| m.compatible(&game.build)),
+        "Не подходит для этой сборки игры."
+    );
+    ensure!(
+        !boot
+            .disabled
+            .as_ref()
+            .is_some_and(|disabled| disabled.contains(&pkg.id)),
+        "Модуль временно недоступен."
+    );
+    ensure!(
+        hardware || !needs_vulkan(pkg),
+        "Проверьте совместимость видеокарты и обновите драйвер."
+    );
+    Ok(())
+}
+pub fn select(m: &Manifest, boot: &Bootstrap, game: &Game) -> Result<Selected> {
     let mut out = Selected::new();
-    for comp in &m.components {
-        if !comp.builds.contains(&game.build) {
-            ensure!(
-                comp.kind != "runtime",
-                "Runtime не проверен для этой версии GMod."
-            );
+    let hardware = hardware_support(m);
+    for pkg in &m.packages {
+        compatibility(pkg, boot, game, hardware)?;
+        for f in &pkg.files {
+            if let Some(mut file) = pkg.component(f) {
+                file.original = None;
+                ensure!(
+                    out.insert(f.path.clone(), file).is_none(),
+                    "Конфликт файлов модулей."
+                );
+            }
+        }
+    }
+    // Only the stock Runtime is accepted from a legacy manifest.
+    for c in &m.components {
+        if c.kind != "runtime" {
             continue;
         }
-        match comp.kind.as_str() {
-            "dxvk" if !preferences.dxvk || !b.dxvk => continue,
-            "cef" if !preferences.cef || !b.cef => continue,
-            "dxvk" => {
-                ensure!(
-                    comp.version.starts_with("3."),
-                    "Политика видеодрайверов рассчитана на DXVK 3.x."
-                );
-                ensure!(
-                    probe()?.iter().any(|g| g.supported),
-                    "Обновите драйвер или выключите DXVK."
-                );
-            }
-            "cef" => {
-                for name in ["libcef.dll", "html_chromium.dll", "icudtl.dat"] {
-                    ensure!(
-                        comp.files.iter().any(
-                            |f| f.target == format!("bin/win64/{name}") && f.original.is_some()
-                        ),
-                        "Нужен проверенный комплект CEF с привязкой к оригиналам."
-                    );
-                }
-            }
-            "runtime" => ensure!(comp.version == m.runtime, "Не совпадает версия Runtime."),
-            _ => anyhow::bail!("Неизвестный компонент."),
-        }
-        for f in &comp.files {
+        ensure!(
+            c.builds.contains(&game.build),
+            "Нужна совместимая версия Runtime."
+        );
+        for f in &c.files {
             ensure!(
-                target_ok(&comp.kind, &f.target),
-                "Недопустимый путь компонента."
+                f.target == "garrysmod/lua/bin/gmcl_grailwar_win64.dll"
+                    && out.insert(f.target.clone(), f.clone()).is_none(),
+                "Недопустимый файл Runtime."
             );
-            out.insert(f.target.clone(), f.clone());
         }
     }
     ensure!(
         out.contains_key("garrysmod/lua/bin/gmcl_grailwar_win64.dll"),
-        "Runtime для этой сборки не опубликован."
+        "Нет совместимого игрового модуля."
     );
     Ok(out)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_engine_override() {
-        assert!(!target_ok("dxvk", "bin/win64/engine.dll"));
-        assert!(!target_ok("cef", "bin/win64/locales/../x.pak"))
-    }
-    #[test]
-    #[ignore = "reads actual Windows Vulkan devices"]
-    fn local_vulkan() {
-        println!("Vulkan: {:?}", probe())
-    }
+#[test]
+fn rejects_engine_override() {
+    assert!(!allowed_target("bin/win64/engine.dll"));
+    assert!(!allowed_target("bin/win64/locales/../x.pak"));
+}
+#[test]
+fn migrates_only_explicit_legacy_choices() -> Result<()> {
+    let old: Graphics = serde_json::from_str(r#"{"dxvk":false,"cef":true}"#)?;
+    assert_eq!(
+        serde_json::to_value(old)?,
+        serde_json::json!({"modules":{"grailwar-vulkan":false,"grailwar-cef":true}})
+    );
+    let recent: Graphics = serde_json::from_str(r#"{"modules":{"future":false},"dxvk":true}"#)?;
+    assert_eq!(recent.modules, BTreeMap::from([("future".into(), false)]));
+    let empty: Graphics = serde_json::from_str("{}")?;
+    assert!(empty.modules.is_empty());
+    Ok(())
 }

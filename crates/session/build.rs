@@ -8,6 +8,8 @@ use std::{env, fs, path::PathBuf};
 struct Public {
     origin: String,
     manifest_keys: Vec<String>,
+    #[serde(default)]
+    package_keys: Vec<String>,
     updater_key: String,
     mirrors: Vec<String>,
 }
@@ -63,10 +65,21 @@ fn main() {
     );
     assert!(
         p.manifest_keys.len() <= 16
-            && p.manifest_keys.iter().all(|s| s.len() == 64
-                && s.bytes().all(|b| b.is_ascii_hexdigit())
-                && !s.bytes().all(|b| b == b'0')),
-        "invalid manifest key"
+            && p.package_keys.len() <= 32
+            && p.manifest_keys
+                .iter()
+                .chain(&p.package_keys)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == p.manifest_keys.len() + p.package_keys.len()
+            && p.manifest_keys
+                .iter()
+                .chain(&p.package_keys)
+                .all(|s| s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && !s.bytes().all(|b| b == b'0')),
+        "invalid public key or shared manifest and package key"
     );
     assert!(
         p.mirrors.len() <= 16 && p.mirrors.iter().all(|s| dns(s)),
@@ -78,8 +91,8 @@ fn main() {
     );
     if env::var("GW_REQUIRE_TRUST").as_deref() == Ok("1") {
         assert!(
-            !p.manifest_keys.is_empty() && !p.updater_key.is_empty(),
-            "distribution requires manifest + updater public keys"
+            !p.manifest_keys.is_empty() && !p.package_keys.is_empty() && !p.updater_key.is_empty(),
+            "distribution requires manifest, package and updater public keys"
         );
     }
     fs::write(
