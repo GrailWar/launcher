@@ -157,6 +157,9 @@ impl Reader {
             "corrupt block {}",
             b.path
         );
+        if b.path.ends_with(".vcs") {
+            validate_shader(&b.path, &data)?;
+        }
         if self.index.catalog.is_some() && b.path.ends_with(".json") {
             ensure!(
                 crate::public_config::validate(&data),

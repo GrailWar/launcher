@@ -117,6 +117,9 @@ pub fn asset_allowed(path: &str) -> bool {
         return false;
     };
     let ext = path.rsplit('.').next().unwrap_or("");
+    if ext == "vcs" {
+        return shader_profile(path).is_some();
+    }
     if ext == "json" {
         return path.starts_with("cfg/client/") || path.starts_with("grailwar/client/");
     }
@@ -131,6 +134,57 @@ pub fn asset_allowed(path: &str) -> bool {
             | ("scenes", "vcd")
             | ("scripts", "pcf" | "vsc")
     )
+}
+// Only our single-combination DX9 programs belong in the managed addon.
+// Never accept a replacement for a stock Source shader or a shader DLL.
+fn shader_profile(path: &str) -> Option<u32> {
+    let file = path.strip_prefix("shaders/fxc/gw_")?.strip_suffix(".vcs")?;
+    Some(match file {
+        "air_vs30" | "alloy_vs30" | "cluster_vs30" => 0xfffe0300,
+        "air_ps30" | "alloy_ps30" | "cluster_ps30" => 0xffff0300,
+        "mirror_vs20" | "scatter_vs20" => 0xfffe0200,
+        "prism_diffuse_ps20b"
+        | "prism_resolve_ps20b"
+        | "prism_seed_ps20b"
+        | "mirror_ps20b"
+        | "scatter_ps20b" => 0xffff0201,
+        _ => return None,
+    })
+}
+pub(crate) fn shader_size(n: u64) -> bool {
+    (72..=131128).contains(&n) && n.is_multiple_of(4)
+}
+pub(crate) fn validate_shader(path: &str, data: &[u8]) -> Result<()> {
+    let profile = shader_profile(path).context("unsupported shader")?;
+    ensure!(shader_size(data.len() as u64), "bad shader length");
+    let n = data.len() as u32;
+    let word = |i: usize| u32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
+    // The source CRC is variable; the signed per-file hash covers the
+    // complete table, source CRC and DX9 program.
+    let expected = [
+        6,
+        1,
+        1,
+        0,
+        0,
+        2,
+        word(6),
+        0,
+        48,
+        u32::MAX,
+        n,
+        0,
+        0x80000000 | (n - 56),
+        0,
+        n - 64,
+        profile,
+    ];
+    ensure!(
+        expected.iter().enumerate().all(|(i, v)| word(i) == *v)
+            && data.ends_with(&[255, 255, 0, 0, 255, 255, 255, 255]),
+        "invalid VCS v6 program: {path}"
+    );
+    Ok(())
 }
 pub fn client_script(path: &str) -> Result<()> {
     ensure!(

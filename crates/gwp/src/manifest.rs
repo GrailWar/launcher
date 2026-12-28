@@ -106,6 +106,7 @@ impl Package {
         for e in &self.files {
             ensure!(
                 e.size <= MAX_FILE
+                    && (!e.path.ends_with(".vcs") || shader_size(e.size))
                     && is_hash(&e.sha256)
                     && checked_path(&e.path)? == e.path
                     && paths.insert(&e.path),

@@ -171,6 +171,7 @@ impl Module {
         for f in files {
             ensure!(
                 module_path(&f.path)
+                    && (!f.path.ends_with(".vcs") || shader_size(f.size))
                     && (!f.path.ends_with(".json")
                         || (1..=crate::public_config::MAX_BYTES).contains(&f.size))
                     && if native {

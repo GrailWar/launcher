@@ -200,6 +200,8 @@ fn input(
     ensure!(meta.is_file() && size <= MAX_FILE, "invalid input size");
     let mut h = Sha256::new();
     let settings = name.ends_with(".json");
+    let shader = name.ends_with(".vcs");
+    ensure!(!shader || shader_size(size), "bad shader length: {name}");
     ensure!(
         !settings || size <= crate::public_config::MAX_BYTES,
         "Client settings exceed 1 MiB: {name}"
@@ -211,6 +213,9 @@ fn input(
         let n = left.min(BLOCK_SIZE as u64) as usize;
         budget.wait(n)?;
         f.read_exact(&mut buf[..n])?;
+        if shader {
+            validate_shader(&name, &buf[..n])?;
+        }
         ensure!(
             !settings || crate::public_config::validate(&buf[..n]),
             "Проверьте JSON и удалите закрытые настройки из {name}."

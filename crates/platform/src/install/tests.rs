@@ -740,9 +740,56 @@ fn signed_release_from_fixture() -> Result<()> {
     assert_eq!(gwp::file_hash(layout.game.join(RUNTIME))?, expected);
     crate::engine::attach(root, &game, &installed, &trust)?;
     assert_eq!(gwp::file_hash(&target)?, expected);
+    let attached = game.directory.join(crate::activation::ADDON);
+    // An opt-in snapshot lets the isolated engine lab load the actual files
+    // attached by Launcher after this temporary Steam fixture is restored.
+    // Never export modules, Lua, credentials, or the user's Steam directory.
+    let export = std::env::var_os("GW_TEST_EXPORT_ADDON").map(std::path::PathBuf::from);
+    let snapshot = export
+        .as_ref()
+        .map(|dir| tempfile::tempdir_in(dir.parent().unwrap_or(&fixture)))
+        .transpose()?;
+    let mut shaders = 0;
+    let mut footwork = 0;
+    for (name, entry) in installed.manifest.resolved() {
+        if installed.components.contains_key(name) || name.ends_with(".lua") {
+            continue;
+        }
+        let shader = name.ends_with(".vcs");
+        let motion = name.starts_with("models/grailwar/motion/footwork.");
+        if shader || motion {
+            assert_eq!(
+                gwp::file_hash(safe_join(&attached, name, false)?)?,
+                entry.sha256
+            );
+            assert!(!game.directory.join("garrysmod").join(name).exists());
+            shaders += usize::from(shader);
+            footwork += usize::from(motion);
+        }
+        if let Some(snapshot) = &snapshot {
+            let src = safe_join(&attached, name, false)?;
+            let dest = safe_join(snapshot.path(), name, true)?;
+            if fs::hard_link(&src, &dest).is_err() {
+                let mut file = fs::File::create_new(dest)?;
+                assert_eq!(
+                    std::io::copy(&mut fs::File::open(src)?, &mut file)?,
+                    entry.size
+                );
+            }
+        }
+    }
+    if std::env::var_os("GW_TEST_CONTENT_ROOT").is_some() || export.is_some() {
+        assert_eq!((shaders, footwork), (13, 4));
+    }
     assert!(crate::steam::pe64(&target, true)?);
     crate::engine::restore(root, &trust)?;
+    assert!(!attached.join("shaders").exists());
+    assert!(!attached.join("models/grailwar/motion").exists());
     assert!(!target.exists() && !crate::engine::needs_recovery(root));
+    if let (Some(snapshot), Some(export)) = (snapshot, export) {
+        assert!(export.is_absolute() && !export.try_exists()?);
+        fs::rename(snapshot.path(), export)?;
+    }
     Ok(())
 }
 

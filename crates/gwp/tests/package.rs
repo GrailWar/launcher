@@ -123,6 +123,69 @@ fn normalization_and_reparse_controls() -> Result<()> {
     Ok(())
 }
 #[test]
+fn only_named_single_combo_source_shaders_can_be_installed() -> Result<()> {
+    let dir = tempdir()?;
+    let dst = tempdir()?;
+    let path = "shaders/fxc/gw_alloy_ps30.vcs";
+    let file = dir.path().join(path);
+    fs::create_dir_all(file.parent().unwrap())?;
+    for bad in [
+        "shaders/fxc/vertexlitgeneric_ps30.vcs",
+        "shaders/fxc/gw_unknown_ps30.vcs",
+        "shaders/fxc/gw_alloy_ps20b.vcs",
+        "shaders/fxc/gw_alloy_ps30.vcs.dll",
+        "shaders/fxc/gw_alloy_ps30.hlsl",
+        "shaders/fxc/gw_alloy_ps30/sub.vcs",
+        "materials/gw_alloy_ps30.vcs",
+    ] {
+        assert!(!asset_allowed(bad), "{bad}");
+    }
+    let words: [u32; 18] = [
+        6,
+        1,
+        1,
+        0,
+        0,
+        2,
+        123,
+        0,
+        48,
+        u32::MAX,
+        72,
+        0,
+        0x80000010,
+        0,
+        8,
+        0xffff0300,
+        65535,
+        u32::MAX,
+    ];
+    let bytes = words
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    for index in [0, 32, 48, 56, 60, 64, 71] {
+        let mut bad = bytes.clone();
+        bad[index] ^= 1;
+        fs::write(&file, bad)?;
+        assert!(build(dir.path(), dst.path(), None, None).is_err());
+    }
+    fs::write(&file, &bytes)?;
+    let secret = Secret::new([2; 32]);
+    let package = build(dir.path(), dst.path(), None, Some(&secret))?;
+    assert_eq!(package.files[0].path, path);
+    let mut keys = Keys {
+        signing: vec![key().verifying_key()],
+        ..Keys::default()
+    };
+    keys.add_secret(secret);
+    let vfs = Vfs::mount(dst.path(), &snapshot(package), &keys, 4)?;
+    let addon = tempdir()?;
+    vfs.materialize(path, addon.path())?;
+    assert_eq!(fs::read(addon.path().join(path))?, bytes);
+    Ok(())
+}
+#[test]
 fn encrypted_chunked_map_incremental_repair() -> Result<()> {
     let dir = tempdir()?;
     let dst = tempdir()?;
