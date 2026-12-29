@@ -16,7 +16,7 @@ mod accounts;
 mod releases;
 #[cfg(test)]
 mod tests;
-pub use accounts::{AccountAction, Provider};
+pub use accounts::{AccountAction, Provider, VerifiedExchange};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ProjectCard {
@@ -656,12 +656,15 @@ impl Api {
         self.legacy_publisher = false;
         Ok(())
     }
-    pub async fn logout(&mut self) -> Result<()> {
+    async fn revoke(&self) -> reqwest::Result<Response> {
         let request = match self.provider {
             Provider::Steam => self.post("logout"),
             Provider::Microsoft => self.v2(reqwest::Method::POST, "auth/logout"),
         };
-        let response = request.timeout(Duration::from_secs(5)).send().await;
+        request.timeout(Duration::from_secs(5)).send().await
+    }
+    pub async fn logout(&mut self) -> Result<()> {
+        let response = self.revoke().await;
         self.forget_login()?;
         if let Ok(r) = &response
             && r.status() == StatusCode::UNAUTHORIZED

@@ -31,6 +31,52 @@ pub enum AccountAction {
     Unlink,
 }
 
+// A response can arrive after the player closes the browser confirmation.
+// Only the matching live dialog may commit it. The webview never gets a token.
+pub struct VerifiedExchange {
+    id: String,
+    owner: String,
+    expires: u64,
+    login: Option<Api>,
+    profile: Profile,
+}
+
+impl VerifiedExchange {
+    // Keep ownership of any fresh token until the protected file was written.
+    // On failure the caller can release its account lock before revoking it.
+    pub fn finish(&mut self, current: &mut Api, id: &str) -> Result<Profile> {
+        ensure!(
+            id == self.id
+                && self.owner == current.account_key()
+                && self.expires > gw_session::now()
+                && self.profile.scope == current.scope,
+            "Срок подтверждения истёк."
+        );
+        if let Some(login) = self.login.as_mut() {
+            ensure!(
+                login.root == current.root
+                    && login.scope == current.scope
+                    && login.trust.origin == current.trust.origin,
+                "Учётная запись изменилась."
+            );
+            login.save_login(&self.profile)?;
+        }
+        if let Some(login) = self.login.take() {
+            *current = login;
+        }
+        self.expires = 0;
+        Ok(std::mem::take(&mut self.profile))
+    }
+
+    pub async fn discard(self) {
+        // Never call logout() here: it also removes the active login file.
+        // A link/unlink confirmation did not issue another session.
+        if let Some(login) = self.login {
+            let _ = login.revoke().await;
+        }
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     crate::catalog::hex_id(id, 32)
 }
@@ -149,6 +195,17 @@ impl Api {
     }
 
     pub async fn exchange(&mut self, p: &Pending) -> Result<Option<Profile>> {
+        let Some(mut confirmation) = self.verify_exchange(p).await? else {
+            return Ok(None);
+        };
+        let result = confirmation.finish(self, &p.data.id);
+        if result.is_err() {
+            confirmation.discard().await;
+        }
+        result.map(Some)
+    }
+
+    pub async fn verify_exchange(&self, p: &Pending) -> Result<Option<VerifiedExchange>> {
         let login = p.action == AccountAction::Login;
         let legacy = login && p.provider == Provider::Steam;
         ensure!(
@@ -178,6 +235,13 @@ impl Api {
         if v.pending {
             return Ok(None);
         }
+        let confirmed = |login, profile| VerifiedExchange {
+            id: p.data.id.clone(),
+            owner: p.owner.clone(),
+            expires: p.data.expires,
+            login,
+            profile,
+        };
         if !login {
             ensure!(v.token.is_none(), "Неожиданная смена сессии.");
             let profile = self.me().await?;
@@ -186,7 +250,7 @@ impl Api {
                     && profile.providers.contains(&p.provider) == (p.action == AccountAction::Link),
                 "Список привязок изменился. Обновите профиль."
             );
-            return Ok(Some(profile));
+            return Ok(Some(confirmed(None, profile)));
         }
         let mut candidate = self.clone();
         candidate.provider = p.provider;
@@ -196,16 +260,165 @@ impl Api {
                 .filter(|t| gwp::is_hash(t))
                 .context("Нет токена входа.")?,
         );
-        let profile = candidate.me().await?;
-        candidate.save_login(&profile)?;
-        *self = candidate;
-        Ok(Some(profile))
+        ensure!(
+            candidate.account_key() != p.owner,
+            "Неожиданный токен входа."
+        );
+        let profile = match candidate.me().await {
+            Ok(profile) => profile,
+            Err(error) => {
+                let _ = candidate.revoke().await;
+                return Err(error);
+            }
+        };
+        Ok(Some(confirmed(Some(candidate), profile)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn cancelled_session_revokes_only_the_new_token() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let home = tempfile::tempdir()?;
+        let site = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = site.local_addr()?.port();
+        let mut current = Api::loopback(home.path(), port, random_id())?;
+        current.save_login(&Profile {
+            scope: "launcher".into(),
+            ..Default::default()
+        })?;
+        let file = home.path().join("launcher.bin");
+        let before = std::fs::read(&file)?;
+        for (provider, route) in [
+            (Provider::Steam, "/api/v1/client/logout"),
+            (Provider::Microsoft, "/api/v2/auth/logout"),
+        ] {
+            let fresh = random_id();
+            let mut login = Api::loopback(home.path(), port, fresh.clone())?;
+            login.provider = provider;
+            let mut confirmation = VerifiedExchange {
+                id: "11".repeat(16),
+                owner: current.account_key(),
+                expires: gw_session::now() + 300,
+                login: Some(login),
+                profile: Profile::default(),
+            };
+            if provider == Provider::Microsoft {
+                // A failed protected write must leave the token available for
+                // revocation. Keep the active Steam login on disk throughout.
+                let id = confirmation.id.clone();
+                confirmation.profile = Profile {
+                    schema: 2,
+                    scope: "launcher".into(),
+                    provider,
+                    providers: vec![provider],
+                    account_id: "03".repeat(16),
+                    ..Default::default()
+                };
+                let lock = std::os::windows::fs::OpenOptionsExt::share_mode(
+                    std::fs::OpenOptions::new().read(true),
+                    1,
+                )
+                .open(&file)?;
+                assert!(confirmation.finish(&mut current, &id).is_err());
+                drop(lock);
+            }
+            let receive = async {
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(5), site.accept()).await??;
+                let mut lines = BufReader::new(&mut socket).lines();
+                let first = lines.next_line().await?.unwrap();
+                assert_eq!(first, format!("POST {route} HTTP/1.1"));
+                let mut tokens = 0;
+                while let Some(line) = lines.next_line().await? {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (key, value) = line.split_once(": ").unwrap();
+                    if key.eq_ignore_ascii_case("authorization") {
+                        tokens += 1;
+                        assert!(value.strip_prefix("Bearer ") == Some(fresh.as_str()));
+                    }
+                }
+                assert_eq!(tokens, 1);
+                socket
+                    .write_all(b"HTTP/1.1 204 OK\r\nConnection: close\r\n\r\n")
+                    .await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let ((), served) = tokio::join!(confirmation.discard(), receive);
+            served?;
+            assert!(std::fs::read(&file)? == before);
+            assert_eq!(
+                Api::new(home.path(), "launcher")?.account_key(),
+                current.account_key()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_a_current_browser_confirmation_can_replace_the_login() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut current = Api::new(home.path(), "launcher")?;
+        let mut next = current.clone();
+        next.token = Zeroizing::new(random_id());
+        next.provider = Provider::Microsoft;
+        let id = "11".repeat(16);
+        let owner = current.account_key();
+        let confirmation = |expires| VerifiedExchange {
+            id: id.clone(),
+            owner: owner.clone(),
+            expires,
+            login: Some(next.clone()),
+            profile: Profile {
+                schema: 2,
+                scope: "launcher".into(),
+                provider: Provider::Microsoft,
+                providers: vec![Provider::Microsoft],
+                account_id: "03".repeat(16),
+                ..Default::default()
+            },
+        };
+        let deadline = gw_session::now() + 300;
+        drop(confirmation(deadline));
+        assert!(
+            confirmation(gw_session::now())
+                .finish(&mut current, &id)
+                .is_err()
+        );
+        assert!(
+            confirmation(deadline)
+                .finish(&mut current, &"22".repeat(16))
+                .is_err()
+        );
+        let mut changed = current.clone();
+        changed.token = Zeroizing::new(random_id());
+        assert!(confirmation(deadline).finish(&mut changed, &id).is_err());
+        let mut publisher = Api::new(home.path(), "publisher")?;
+        assert!(confirmation(deadline).finish(&mut publisher, &id).is_err());
+        assert!(!home.path().join("launcher.bin").exists());
+        assert!(!home.path().join("publisher.bin").exists());
+        assert!(!current.logged_in());
+        let mut verified = confirmation(deadline);
+        verified.finish(&mut current, &id)?;
+        assert!(verified.login.is_none());
+        assert!(verified.finish(&mut current, &id).is_err());
+        assert_eq!(current.account_key(), next.account_key());
+        assert_eq!(
+            Api::new(home.path(), "launcher")?.account_key(),
+            next.account_key()
+        );
+        assert!(confirmation(deadline).finish(&mut current, &id).is_err());
+        Ok(())
+    }
 
     #[test]
     fn approval_url_is_bound_to_login_kind_and_exact_site() {
