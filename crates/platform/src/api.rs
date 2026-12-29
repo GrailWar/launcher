@@ -282,7 +282,7 @@ pub(crate) async fn limited(mut response: Response, max: usize) -> Result<Vec<u8
     Ok(body)
 }
 #[derive(Debug)]
-struct ResponseError(StatusCode, String);
+struct ResponseError(StatusCode, String, Option<Duration>);
 impl std::fmt::Display for ResponseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.1)
@@ -291,6 +291,11 @@ impl std::fmt::Display for ResponseError {
 impl std::error::Error for ResponseError {}
 pub fn http_status(error: &anyhow::Error) -> Option<u16> {
     error.downcast_ref::<ResponseError>().map(|e| e.0.as_u16())
+}
+/// Web Core uses integer seconds for its 429 responses. Only act on a bounded
+/// explicit hint; callers decide whether their operation may be repeated.
+pub fn retry_after(error: &anyhow::Error) -> Option<Duration> {
+    error.downcast_ref::<ResponseError>()?.2
 }
 pub fn network_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<reqwest::Error>().is_some()
@@ -301,6 +306,13 @@ pub async fn checked(response: Response, max: usize) -> Result<Vec<u8>> {
     if code.is_success() {
         return limited(response, max).await;
     }
+    let wait = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| code == StatusCode::TOO_MANY_REQUESTS && (1..=60).contains(n))
+        .map(Duration::from_secs);
     let problem = limited(response, 8192)
         .await
         .ok()
@@ -314,6 +326,7 @@ pub async fn checked(response: Response, max: usize) -> Result<Vec<u8>> {
     Err(ResponseError(
         code,
         problem.unwrap_or_else(|| format!("Сайт GrailWar вернул HTTP {}.", code.as_u16())),
+        wait,
     )
     .into())
 }
