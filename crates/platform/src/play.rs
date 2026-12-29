@@ -137,7 +137,7 @@ impl GameSession<'_> {
     ) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "Запуск отменён.");
         if let Some(open) = menu {
-            open.validate(self.game, self.api, self.server)?;
+            open.validate(self.game, self.api, self.server, self.installed.project())?;
             ensure!(
                 open.manifest() == self.installed.envelope_id,
                 "Изменился выпуск клиента."

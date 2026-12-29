@@ -5,11 +5,12 @@ use crate::{
     steam::Game,
 };
 use anyhow::{Result, ensure};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(PartialEq, Debug)]
 struct Binding {
+    project: String,
     account: String,
     game: PathBuf,
     steam: PathBuf,
@@ -19,8 +20,9 @@ struct Binding {
     generation: u64,
 }
 impl Binding {
-    fn new(game: &Game, api: &Api, server: &Server) -> Self {
+    fn new(game: &Game, api: &Api, server: &Server, project: &str) -> Self {
         Self {
+            project: project.to_owned(),
             account: api.account_key(),
             game: game.directory.clone(),
             steam: game.steam.clone(),
@@ -35,6 +37,7 @@ impl Binding {
 pub struct Menu {
     binding: Binding,
     manifest: String,
+    pub(crate) lease: Arc<crate::gmod::LibraryLock>,
     #[cfg(windows)]
     instance: instance::Process,
 }
@@ -82,13 +85,17 @@ pub(crate) async fn startup_guard(game: &Game, menu: Option<&Menu>) -> Result<()
 }
 
 impl Menu {
+    pub fn project(&self) -> &str {
+        &self.binding.project
+    }
     #[cfg(windows)]
-    pub async fn open(
+    pub(crate) async fn open(
         game: &Game,
         api: &Api,
         server: &Server,
         installed: &Installed,
         cancel: &CancellationToken,
+        lease: Arc<crate::gmod::LibraryLock>,
     ) -> Result<Self> {
         use anyhow::Context;
         use tokio::time::{Duration, timeout};
@@ -99,6 +106,7 @@ impl Menu {
                 && server.channel == installed.manifest.channel,
             "Сначала обновите информацию о выпуске."
         );
+        lease.validate(&game.directory)?;
         game.recheck()?;
         ensure!(
             !crate::steam::running()?,
@@ -116,18 +124,20 @@ impl Menu {
                 result.context("Steam не открыл GMod x64. Проверьте запросы Steam и повторите запуск.")??,
         };
         Ok(Self {
-            binding: Binding::new(game, api, server),
+            binding: Binding::new(game, api, server, installed.project()),
             manifest: installed.envelope_id.clone(),
+            lease,
             instance,
         })
     }
     #[cfg(not(windows))]
-    pub async fn open(
+    pub(crate) async fn open(
         _: &Game,
         _: &Api,
         _: &Server,
         _: &Installed,
         _: &CancellationToken,
+        _: Arc<crate::gmod::LibraryLock>,
     ) -> Result<Self> {
         anyhow::bail!("Windows required")
     }
@@ -144,11 +154,18 @@ impl Menu {
     pub(crate) fn manifest(&self) -> &str {
         &self.manifest
     }
-    pub(crate) fn validate(&self, game: &Game, api: &Api, server: &Server) -> Result<()> {
+    pub(crate) fn validate(
+        &self,
+        game: &Game,
+        api: &Api,
+        server: &Server,
+        project: &str,
+    ) -> Result<()> {
+        self.lease.validate(&game.directory)?;
         game.recheck()?;
         ensure!(
-            self.binding == Binding::new(game, api, server) && api.logged_in(),
-            "Изменился аккаунт, канал или выпуск. Закройте GMod и запустите заново."
+            self.binding == Binding::new(game, api, server, project) && api.logged_in(),
+            "Изменился проект, аккаунт, канал или выпуск. Закройте GMod и запустите заново."
         );
         self.check_process(game)
     }
@@ -168,6 +185,7 @@ impl Menu {
         addr: SocketAddr,
         cancel: &CancellationToken,
     ) -> Result<()> {
+        self.lease.validate(&game.directory)?;
         game.recheck()?;
         self.check_process(game)?;
         ensure!(!cancel.is_cancelled(), "Вход отменён.");
@@ -385,6 +403,27 @@ mod instance {
 mod tests {
     use super::*;
     #[test]
+    fn project_switch_during_preload() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let api = Api::new(home.path(), "launcher")?;
+        let game = Game {
+            build: "42".into(),
+            branch: "public".into(),
+            steam: home.path().join("steam.exe"),
+            directory: home.path().join("GarrysMod"),
+            display: Default::default(),
+        };
+        let server: Server = serde_json::from_value(
+            serde_json::json!({"id":"one","address":"127.0.0.1:27015","state":"LOBBY","age":0,"channel":"production","generation":1}),
+        )?;
+        assert_ne!(
+            Binding::new(&game, &api, &server, "amber"),
+            Binding::new(&game, &api, &server, "frost")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn startup_is_local_only() {
         assert_eq!(arguments(), ["-applaunch", "4000", "-64bit", "-noworkshop"]);
         assert_eq!(
@@ -452,15 +491,27 @@ pub(crate) async fn exercise(
         ensure!(instance.pid == child.id());
         let open = Menu {
             instance,
-            binding: Binding::new(game, update.api, update.server),
+            binding: Binding::new(game, update.api, update.server, installed.project()),
             manifest: installed.envelope_id.clone(),
+            lease: Arc::new(crate::gmod::LibraryLock::acquire(&game.directory)?),
         };
+        ensure!(
+            open.validate(game, update.api, update.server, "other")
+                .is_err()
+        );
+        ensure!(crate::gmod::LibraryLock::acquire(&game.directory).is_err());
         let mut newer = update.server.clone();
         newer.generation += 1;
-        ensure!(open.validate(game, update.api, &newer).is_err());
+        ensure!(
+            open.validate(game, update.api, &newer, installed.project())
+                .is_err()
+        );
         let guest = tempfile::tempdir()?;
         let api = Api::new(guest.path(), "launcher")?;
-        ensure!(open.validate(game, &api, update.server).is_err());
+        ensure!(
+            open.validate(game, &api, update.server, installed.project())
+                .is_err()
+        );
         let cancelled = CancellationToken::new();
         cancelled.cancel();
         ensure!(

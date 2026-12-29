@@ -29,6 +29,11 @@ const MARKER: &str = "owner.id";
 struct Receipt {
     id: String,
     games: Vec<PathBuf>,
+    #[serde(default = "legacy_owner")]
+    project_id: String,
+}
+fn legacy_owner() -> String {
+    crate::catalog::LEGACY_PROJECT.into()
 }
 fn receipts(root: &Path) -> Result<Option<Receipt>> {
     let path = root.join(RECEIPT);
@@ -38,6 +43,7 @@ fn receipts(root: &Path) -> Result<Option<Receipt>> {
     let receipt: Receipt = unseal(&path)?;
     ensure!(
         is_hash(&receipt.id)
+            && crate::projects::valid_project(&receipt.project_id)
             && receipt.games.len() <= 32
             && receipt.games.iter().all(|d| d.is_absolute()),
         "invalid installation receipt"
@@ -66,7 +72,26 @@ fn owner(base: &Path) -> Result<Option<String>> {
 
 /// Bind the managed tree to this Windows profile before recovery or activation.
 /// A Steam path can later point to a different copy of the game.
+#[cfg(test)]
 pub(crate) fn tracked_layout(root: &Path, game: &Path) -> Result<Layout> {
+    track_project(
+        root,
+        game,
+        crate::catalog::LEGACY_PROJECT,
+        &crate::gmod::LibraryLock::acquire(game)?,
+    )
+}
+pub(crate) fn track_project(
+    root: &Path,
+    game: &Path,
+    project: &str,
+    lease: &crate::gmod::LibraryLock,
+) -> Result<Layout> {
+    lease.validate(game)?;
+    ensure!(
+        crate::projects::valid_project(project),
+        "Неизвестный проект."
+    );
     ensure!(
         game.is_absolute() && managed_dir(game)?,
         "invalid game root"
@@ -75,7 +100,12 @@ pub(crate) fn tracked_layout(root: &Path, game: &Path) -> Result<Layout> {
     let mut receipt = receipts(root)?.unwrap_or_else(|| Receipt {
         id: random_id(),
         games: vec![],
+        project_id: project.into(),
     });
+    ensure!(
+        receipt.project_id == project,
+        "Сначала восстановите файлы другого проекта."
+    );
     let marker = owner(&base)?;
     if let Some(id) = &marker {
         ensure!(
@@ -306,7 +336,17 @@ fn clean_addon(
     Ok(())
 }
 pub(crate) fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
-    if let Some(Receipt { id, mut games }) = receipts(root)? {
+    remove_game_files_under(root, trust, None)
+}
+pub(crate) fn project_owner(root: &Path) -> Result<Option<String>> {
+    Ok(receipts(root)?.map(|r| r.project_id))
+}
+pub(crate) fn remove_game_files_under(
+    root: &Path,
+    trust: &Trust,
+    held: Option<&crate::gmod::LibraryLock>,
+) -> Result<()> {
+    if let Some(Receipt { id, mut games, .. }) = receipts(root)? {
         // Steam can move an installation after the receipt was recorded.
         let custom = fs::read(root.join("steam.json"))
             .ok()
@@ -337,6 +377,11 @@ pub(crate) fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
             if !managed_dir(&base)? {
                 continue;
             }
+            let _guard = match held {
+                Some(lease) if lease.owns(&path)? => None,
+                _ => Some(crate::gmod::LibraryLock::acquire(&path)?),
+            };
+            ensure!(!steam::running()?, "Дождитесь закрытия игры.");
             match owner(&base)? {
                 Some(marker) if marker == id => {}
                 None if base.join("active.json").try_exists()?

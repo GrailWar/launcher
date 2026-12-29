@@ -333,16 +333,19 @@ fn ready_files(
 }
 impl Update<'_> {
     pub async fn execute(&self) -> Result<Installed> {
-        self.prepare(LEGACY_PROJECT, None, None).await
+        let guard = crate::gmod::LibraryLock::acquire(&self.game.directory)?;
+        self.prepare(LEGACY_PROJECT, None, None, &guard).await
     }
     pub async fn recheck(&self, menu: &crate::standby::Menu) -> Result<Installed> {
-        self.prepare(LEGACY_PROJECT, None, Some(menu)).await
+        self.prepare(LEGACY_PROJECT, None, Some(menu), &menu.lease)
+            .await
     }
     pub(crate) async fn prepare(
         &self,
         project: &str,
         verified: Option<VerifiedBuild>,
         menu: Option<&crate::standby::Menu>,
+        lease: &crate::gmod::LibraryLock,
     ) -> Result<Installed> {
         ensure!(
             projects::valid_project(project)
@@ -361,12 +364,20 @@ impl Update<'_> {
             "Проект, сборка или версия игры изменились."
         );
         check(&self.cancel)?;
+        lease.validate(&self.game.directory)?;
         let _lock = exclusive(self.root)?;
         let layout = if let Some(menu) = menu {
-            menu.validate(self.game, self.api, self.server)?;
+            menu.validate(self.game, self.api, self.server, project)?;
+            ensure!(
+                crate::uninstall::project_owner(self.root)?.as_deref() == Some(project),
+                "Изменился владелец установки."
+            );
             Layout::in_use(&self.game.directory, self.root)?
         } else {
             ensure!(!running()?, "Закройте игру перед обновлением.");
+            if self.root.join(crate::uninstall::RECEIPT).try_exists()? {
+                crate::uninstall::remove_game_files_under(self.root, &self.api.trust, Some(lease))?;
+            }
             projects::recover(self.root)?;
             let layout = projects::profile(self.root, project)?;
             // Recovery has completed. Reclaim staging left by a process exit
@@ -510,7 +521,7 @@ impl Update<'_> {
             if ready {
                 check(&self.cancel)?;
                 if let Some(menu) = menu {
-                    menu.validate(self.game, self.api, self.server)?;
+                    menu.validate(self.game, self.api, self.server, project)?;
                 } else {
                     ensure!(!running()?, "Игра уже запущена.");
                     layout.validate_storage()?;

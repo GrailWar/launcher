@@ -127,8 +127,13 @@ fn aborted_staging_removes_only_the_new_transaction() -> Result<()> {
     let id = random_id();
     let (tx, stage) = layout.stage(&id)?;
     assert_eq!(
-        stage,
-        layout.base.join("transactions").join(&id).join("addon")
+        stage.canonicalize()?,
+        layout
+            .base
+            .join("transactions")
+            .join(&id)
+            .join("addon")
+            .canonicalize()?
     );
     let marker = stage.join("map.bsp");
     fs::write(&marker, b"partial")?;
@@ -1415,5 +1420,84 @@ async fn prepared_menu_recheck() -> Result<()> {
     crate::engine::restore(root, &f.api.trust)?;
     assert_eq!(fs::read(f.game.directory.join(OPTIONAL))?, b"original");
     assert!(!f.game.directory.join(RUNTIME).exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn gmod_foreign_bootstrap() -> Result<()> {
+    let f = Modules::new()?;
+    let root = f.home.path();
+    let installed = f.update(&Graphics::default()).execute().await?;
+    let path = safe_join(&f.game.directory, gwp::CEF_BOOTSTRAP, true)?;
+    fs::write(&path, pe(false))?;
+    assert!(crate::engine::attach(root, &f.game, &installed, &f.api.trust).is_err());
+    assert_eq!(fs::read(path)?, pe(false));
+    assert!(!f.game.directory.join(RUNTIME).exists());
+    assert_eq!(fs::read(f.game.directory.join(OPTIONAL))?, b"original");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn gmod_crash_restore() -> Result<()> {
+    let f = Modules::new()?;
+    let root = f.home.path();
+    let installed = f.update(&Graphics::default()).execute().await?;
+    crate::engine::attach(root, &f.game, &installed, &f.api.trust)?;
+    assert!(crate::engine::needs_recovery(root));
+    // A user returning after a crash can request another operation before
+    // the UI watcher starts. There must be no attached files from the last run.
+    f.update(&Graphics::default()).execute().await?;
+    assert!(!crate::engine::needs_recovery(root));
+    assert!(!f.game.directory.join(RUNTIME).exists());
+    assert_eq!(fs::read(f.game.directory.join(OPTIONAL))?, b"original");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn gmod_existing_install() -> Result<()> {
+    let f = Modules::new()?;
+    let root = f.home.path();
+    atomic(&root.join("steam.json"), &serde_json::to_vec(&root)?)?;
+    let context = crate::adapter::ProjectContext::legacy();
+    let ready = context.inspect(root, Default::default())?;
+    assert_eq!(ready.game.directory, f.game.directory);
+    assert_eq!(ready.installed, Some((3, "production".into())));
+    let prefs = Graphics::default();
+    let update = f.update(&prefs);
+    let prepared = context.prepare(&update, true, None).await?;
+    let running = prepared.running().unwrap();
+    assert_eq!(running.project(), "grailwar");
+    assert_eq!(
+        crate::uninstall::project_owner(root)?.as_deref(),
+        Some("grailwar")
+    );
+    drop(prepared);
+    assert_eq!(fs::read(f.game.directory.join(OPTIONAL))?, b"custom");
+    assert!(crate::engine::restore(root, &f.api.trust).is_err());
+    assert!(context.prepare(&update, true, None).await.is_err());
+    assert!(crate::engine::needs_recovery(root));
+    let receipt = root.join(crate::uninstall::RECEIPT);
+    let mut record: serde_json::Value = gw_session::unseal(&receipt)?;
+    record["project_id"] = "amber".into();
+    gw_session::seal(&receipt, &record)?;
+    assert!(running.finish(&f.api.trust).is_err());
+    assert_eq!(fs::read(f.game.directory.join(OPTIONAL))?, b"custom");
+    // An unmodified v1 installation receipt has no project field.
+    record.as_object_mut().unwrap().remove("project_id");
+    gw_session::seal(&receipt, &record)?;
+    running.finish(&f.api.trust)?;
+    drop(running);
+    assert_eq!(fs::read(f.game.directory.join(OPTIONAL))?, b"original");
+    assert!(!crate::engine::needs_recovery(root));
+    assert!(
+        context
+            .prepare(&update, false, None)
+            .await?
+            .running()
+            .is_none()
+    );
     Ok(())
 }

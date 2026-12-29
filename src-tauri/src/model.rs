@@ -1,6 +1,7 @@
 use crate::desktop::{self, Account, Reply, error};
 use anyhow::{Context, Result, ensure};
 use gw_platform::{
+    adapter::{self, ProjectContext, RunningGame},
     api::{Api, Bootstrap, Server},
     download::{Limits, Progress},
     graphics::{self, Graphics},
@@ -144,6 +145,7 @@ pub struct Hub {
     pub pinned: Mutex<Option<String>>,
     pub timers: Mutex<Vec<(String, u64)>>,
     pub menu: Mutex<Option<Arc<gw_platform::standby::Menu>>>,
+    pub running: Mutex<Option<RunningGame>>,
     pub handoff: Mutex<bool>,
     pub map: Mutex<Option<Arc<gw_platform::play::MapLoad>>>,
     pub times: Mutex<JoinTimes>,
@@ -201,6 +203,7 @@ impl Hub {
                 pinned: Mutex::default(),
                 timers: Mutex::default(),
                 menu: Mutex::default(),
+                running: Mutex::default(),
                 handoff: Mutex::default(),
                 map: Mutex::default(),
                 times: Mutex::new(times),
@@ -245,7 +248,7 @@ impl Hub {
             }
             if modules_changed {
                 ensure!(
-                    *self.recovery.lock() == Recovery::Idle && !steam::running()?,
+                    *self.recovery.lock() == Recovery::Idle && !adapter::game_running()?,
                     "Дождитесь завершения игры и восстановления файлов."
                 );
             }
@@ -266,17 +269,19 @@ impl Hub {
         }
         current.clone()
     }
+    pub fn restore_game(&self, trust: &gw_session::Trust) -> Result<()> {
+        // The job or recovery state reserves this interval. Do not hold a UI
+        // lock while hashing the installation and restoring large DLLs.
+        let running = self.running.lock().clone();
+        adapter::recover(&self.root, trust, running.as_ref())?;
+        self.menu.lock().take();
+        self.running.lock().take();
+        Ok(())
+    }
     pub fn game(&self) -> Result<steam::Game> {
-        let hint = self.root.join("steam.json");
-        let path = if hint.is_file() {
-            ensure!(hint.metadata()?.len() < 16384, "Проверьте каталог Steam.");
-            Some(serde_json::from_slice::<PathBuf>(&std::fs::read(hint)?)?)
-        } else {
-            None
-        };
-        let mut game = steam::discover(path.as_deref())?;
-        game.display = self.settings.lock().display;
-        Ok(game)
+        Ok(ProjectContext::legacy()
+            .inspect(&self.root, self.settings.lock().display)?
+            .game)
     }
     pub fn update(&self, app: &AppHandle, p: Progress) {
         *self.progress.lock() = Some(p.clone());
@@ -440,7 +445,7 @@ pub async fn save(
     settings.validate().map_err(error)?;
     let previous = state.settings.lock().clone();
     if settings.graphics.modules != previous.graphics.modules {
-        if state.cancel.lock().is_some() || steam::running().map_err(error)? {
+        if state.cancel.lock().is_some() || adapter::game_running().map_err(error)? {
             return Err("Дождитесь завершения игры и обновления.".into());
         }
         if settings.server != previous.server {
@@ -480,13 +485,13 @@ pub async fn choose_steam(app: AppHandle, state: State<'_, Arc<Hub>>, reset: boo
         let Some(steam) = desktop::pick(app, "Папка Steam со steam.exe").await? else {
             return Ok(());
         };
-        steam::discover(Some(&steam)).map_err(error)?;
+        adapter::check_steam(&steam).map_err(error)?;
         Some(steam)
     };
     let active = state.cancel.lock();
     if active.is_some()
         || *state.recovery.lock() != Recovery::Idle
-        || steam::running().map_err(error)?
+        || adapter::game_running().map_err(error)?
     {
         return Err("Дождитесь завершения игры и восстановления файлов.".into());
     }
@@ -533,7 +538,7 @@ pub async fn diagnostics(
             "installed":version.ok().flatten(),"problem":issue,"cache":bytes,
             "release_keys":trust.manifest_keys.len(),"package_keys":trust.package_keys.len(),
             "updater":!trust.updater_key.is_empty(),"vulkan":gpu.as_ref().ok(),
-            "gpu_error":gpu.err().map(error),"game_running":steam::running().ok(),
+            "gpu_error":gpu.err().map(error),"game_running":adapter::game_running().ok(),
             "free":fs2::available_space(&s.root).ok(),"timings":s.timers.lock().clone(),
             "joins":{"normal":times.normal,"menu":times.menu,"map":times.map,"preparation":times.preparation}})
     })

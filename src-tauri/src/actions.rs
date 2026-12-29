@@ -4,12 +4,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use gw_platform::{
+    adapter::{self, ProjectContext},
     api::{Api, Bootstrap},
     download::progress,
     identity::Device,
     install,
-    play::GameSession,
-    steam,
 };
 use gw_presence::State as Activity;
 use parking_lot::Mutex;
@@ -76,11 +75,11 @@ impl Job {
     fn ready_to_upgrade(&self) -> Result<()> {
         self.check()?;
         ensure!(
-            !steam::running()?,
+            !adapter::game_running()?,
             "Закройте Garry’s Mod перед установкой новой версии."
         );
         ensure!(
-            !gw_platform::engine::needs_recovery(&self.hub.root),
+            !adapter::needs_recovery(&self.hub.root),
             "Сначала восстановите штатные файлы игры."
         );
         Ok(())
@@ -126,10 +125,10 @@ impl Job {
                     Ok(format!("Освобождено {:.1} МиБ.", bytes as f64 / 1048576.0))
                 }
                 Operation::Restore | Operation::Steam => {
-                    gw_platform::engine::restore(&h.root, &gw_session::Trust::load()?)?;
+                    h.restore_game(&gw_session::Trust::load()?)?;
                     *h.recovery.lock() = Recovery::Idle;
                     if op == Operation::Steam {
-                        steam::restore(&h.game()?)?;
+                        adapter::verify_steam(&h.root)?;
                         Ok("В Steam запрошена проверка файлов игры.".into())
                     } else {
                         Ok("Штатные файлы игры восстановлены.".into())
@@ -155,7 +154,7 @@ impl Job {
             return self.maintenance(op).await;
         }
         let auto = op == Operation::Auto;
-        if auto && (!s.auto_update || steam::running()?) {
+        if auto && (!s.auto_update || adapter::game_running()?) {
             return Ok(String::new());
         }
         let b = h.fetch(&self.app, &api, true).await?;
@@ -188,7 +187,8 @@ impl Job {
             "Выпуск без ключа GrailWar. Для установки нужен подписанный дистрибутив проекта."
         );
         ensure!(!b.maintenance, "Проводятся технические работы.");
-        let game = h.game()?;
+        let project = ProjectContext::legacy();
+        let game = project.inspect(&h.root, s.display)?.game;
         let server = s.select(&b).context("Выберите доступный сервер.")?;
         ensure!(
             server.generation > 0,
@@ -256,30 +256,18 @@ impl Job {
             },
             cancel: self.cancel.clone(),
         };
-        let updated = match &menu {
-            Some(open) => update.recheck(open).await?,
-            None => update.execute().await?,
-        };
+        let prepared = project
+            .prepare(&update, early || joining, menu.as_deref())
+            .await?;
+        if let Some(game) = prepared.running() {
+            *h.running.lock() = Some(game);
+        }
         h.save_timing("Проверка и подготовка клиента", start);
-        self.check()?;
-        let updated = if (early || joining) && menu.is_none() {
-            let (root, game, trust) = (h.root.clone(), game.clone(), api.trust.clone());
-            let (notify, cancel) = (update.notify, update.cancel);
-            tauri::async_runtime::spawn_blocking(move || {
-                gw_platform::engine::attach_with(&root, &game, &updated, &trust, &notify, &cancel)
-                    .map(|_| updated)
-            })
-            .await??
-        } else {
-            updated
-        };
         self.check()?;
         if early {
             h.update(&self.app, progress("prelaunch", 0, 0));
             let at = Instant::now();
-            let open =
-                gw_platform::standby::Menu::open(&game, &api, server, &updated, &self.cancel)
-                    .await?;
+            let open = prepared.open_menu().await?;
             *h.menu.lock() = Some(Arc::new(open));
             h.save_timing("Старт процесса GMod", at);
             return Ok(
@@ -316,7 +304,7 @@ impl Job {
                 server.id,
                 server.play.as_ref().map_or(0, |p| p.event),
                 game.build,
-                updated.envelope_id
+                prepared.envelope_id()
             );
             let mark = || {
                 let (start, prepare) = *times.lock();
@@ -340,35 +328,12 @@ impl Job {
                     let _ = gw_session::atomic(&h.root.join("join-times.json"), &data);
                 }
             };
-            let session = GameSession {
-                world_ready: Some(&mark),
-                api: &api,
-                root: &h.root,
-                server,
-                game: &game,
-                installed: &updated,
-                device: &id,
-                cache_mib: s.cache_mib,
-                presence: h.view.clone(),
-                cancel: self.cancel.clone(),
-            };
-            if let Some(load) = stage {
-                session
-                    .preload(&load, menu.as_deref(), |_| {
-                        *h.handoff.lock() = true;
-                        h.publish(&self.app);
-                    })
-                    .await?;
-            } else if let Some(open) = &menu {
-                session
-                    .run_prepared(open, |_| {
-                        *h.handoff.lock() = true;
-                        h.publish(&self.app);
-                    })
-                    .await?;
-            } else {
-                session.run().await?;
-            }
+            prepared
+                .launch(s.cache_mib, h.view.clone(), stage.as_deref(), &mark, |_| {
+                    *h.handoff.lock() = true;
+                    h.publish(&self.app);
+                })
+                .await?;
             if s.minimize
                 && let Some(window) = self.app.get_webview_window("main")
             {
@@ -413,7 +378,7 @@ pub async fn perform(
     let api = account.api.read().await.clone();
     let settings = state.settings.lock().clone();
     let result = job.execute(api.clone(), settings, operation, target).await;
-    if gw_platform::engine::needs_recovery(&state.root) {
+    if adapter::needs_recovery(&state.root) {
         watch_game(app, state.inner().clone(), api.trust.clone());
     }
     result.map_err(error)
@@ -447,7 +412,7 @@ pub fn watch_game(app: AppHandle, h: Arc<Hub>, trust: gw_session::Trust) {
                 if active.is_some() {
                     false
                 } else {
-                    match steam::running() {
+                    match adapter::game_running() {
                         Ok(true) => false,
                         Ok(false) => {
                             *h.recovery.lock() = Recovery::Restoring;
@@ -459,16 +424,14 @@ pub fn watch_game(app: AppHandle, h: Arc<Hub>, trust: gw_session::Trust) {
             };
             if restore {
                 h.publish(&app);
-                let root = h.root.clone();
+                let hub = h.clone();
                 let t = trust.clone();
-                let restored = tauri::async_runtime::spawn_blocking(move || {
-                    gw_platform::engine::restore(&root, &t)
-                })
-                .await;
+                let restored =
+                    tauri::async_runtime::spawn_blocking(move || hub.restore_game(&t)).await;
                 if matches!(restored, Ok(Ok(()))) {
                     break Recovery::Idle;
                 }
-                if !matches!(steam::running(), Ok(true)) {
+                if !matches!(adapter::game_running(), Ok(true)) {
                     break Recovery::Failed;
                 }
                 *h.recovery.lock() = Recovery::Idle;

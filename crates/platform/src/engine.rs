@@ -3,6 +3,7 @@
 use crate::{
     activation::{Active, copy_checked_with},
     download::Reporter,
+    gmod::LibraryLock,
     identity::random_id,
     install::{FileProgress, Installed, check, exclusive, installed_release, verified_file},
     steam::{Game, running},
@@ -19,9 +20,24 @@ pub(crate) fn profile(root: &Path) -> Result<crate::activation::Layout> {
     crate::projects::profile(root, crate::catalog::LEGACY_PROJECT)
 }
 pub fn restore(root: &Path, trust: &Trust) -> Result<()> {
+    restore_under(root, trust, None)
+}
+pub(crate) fn restore_under(
+    root: &Path,
+    trust: &Trust,
+    owner: Option<(&LibraryLock, &str)>,
+) -> Result<()> {
     let _guard = exclusive(root)?;
     ensure!(!running()?, "Дождитесь закрытия игры.");
-    uninstall::remove_game_files(root, trust)?;
+    if let Some((_, project)) = owner {
+        ensure!(
+            uninstall::project_owner(root)?
+                .as_deref()
+                .is_none_or(|id| id == project),
+            "Изменился владелец установки."
+        );
+    }
+    uninstall::remove_game_files_under(root, trust, owner.map(|(lease, _)| lease))?;
     crate::projects::recover(root)
 }
 pub fn needs_recovery(root: &Path) -> bool {
@@ -49,11 +65,30 @@ pub fn attach_with(
     notify: &Reporter,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let lease = LibraryLock::acquire(&game.directory)?;
+    attach_under(root, game, installed, trust, notify, cancel, &lease)
+}
+pub(crate) fn attach_under(
+    root: &Path,
+    game: &Game,
+    installed: &Installed,
+    trust: &Trust,
+    notify: &Reporter,
+    cancel: &CancellationToken,
+    lease: &LibraryLock,
+) -> Result<()> {
     check(cancel)?;
+    lease.validate(&game.directory)?;
     let _guard = exclusive(root)?;
     ensure!(!running()?, "Игра уже запущена.");
-    uninstall::remove_game_files(root, trust)?;
+    uninstall::remove_game_files_under(root, trust, Some(lease))?;
     game.recheck()?;
+    // The standalone browser is allowed only as part of the complete
+    // authenticated CEF module. Never inherit a binary left in Steam.
+    ensure!(
+        !safe_join(&game.directory, gwp::CEF_BOOTSTRAP, true)?.try_exists()?,
+        "В каталоге игры обнаружен посторонний загрузчик CEF. Переместите его перед продолжением."
+    );
     let src = crate::projects::profile(root, installed.project())?;
     let saved = src.current()?;
     ensure!(
@@ -77,7 +112,7 @@ pub fn attach_with(
     }
     check(cancel)?;
     ensure!(!running()?, "Игра уже запущена.");
-    let target = uninstall::tracked_layout(root, &game.directory)?;
+    let target = uninstall::track_project(root, &game.directory, installed.project(), lease)?;
     let old = target.current()?;
     target.check_unknown(&old)?;
     ensure!(
@@ -128,6 +163,7 @@ pub fn attach_with(
     }
     ensure!(!running()?, "Игра уже запущена.");
     check(cancel)?;
+    lease.validate(&game.directory)?;
     target.commit(&old, &next, Some(tx), cancel, Some(game))?;
     target.tidy()
 }

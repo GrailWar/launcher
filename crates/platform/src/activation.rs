@@ -18,6 +18,9 @@ use std::{
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+mod faults;
+
 pub const ADDON: &str = "garrysmod/addons/grailwar_managed";
 const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const MAX_STATE: usize = 64 * 1024 * 1024;
@@ -277,13 +280,21 @@ impl Layout {
     pub fn current(&self) -> Result<Active> {
         Active::read(&self.base.join("active.json"))
     }
+    // tempfile persists via MoveFileExW. A transaction ID and a stock hash
+    // alone occupy 135 characters, before adding a project's installation
+    // path. Use the extended Windows path for the private staging tree.
+    fn transactions(&self) -> Result<PathBuf> {
+        self.validate_storage()?;
+        let parent = self.base.join("transactions");
+        #[cfg(windows)]
+        let parent = parent.canonicalize()?;
+        Ok(parent)
+    }
     /// Reserve a random transaction ID exclusively. Before the journal exists,
     /// all failures, including cancellation, discard only this staging tree.
     fn transaction(&self, id: &str) -> Result<TempDir> {
         ensure!(is_hash(id), "invalid transaction");
-        self.validate_storage()?;
-        let parent = self.base.join("transactions");
-        ensure!(existing_dir(&parent)?, "unsafe transaction directory");
+        let parent = self.transactions()?;
         Ok(tempfile::Builder::new()
             .prefix(id)
             .rand_bytes(0)
@@ -338,7 +349,7 @@ impl Layout {
         ensure!(is_hash(&tx.id), "invalid transaction");
         self.validate_storage()?;
         if self.current()?.transaction != tx.id {
-            let dir = self.base.join("transactions").join(&tx.id);
+            let dir = self.transactions()?.join(&tx.id);
             ensure!(existing_dir(&dir)?, "Отсутствует каталог восстановления.");
             // Validate every backup before moving a single live file. A missing
             // old-N is safe only before the swap or after a completed rollback.
@@ -445,7 +456,7 @@ impl Layout {
     // Recovery can safely repeat this step after a process exit.
     fn retain_previous(&self, transaction: &str) -> Result<()> {
         if self.is_profile() {
-            let dir = self.base.join("transactions").join(transaction);
+            let dir = self.transactions()?.join(transaction);
             if existing_dir(&dir)? {
                 let previous = Active::read(&dir.join("previous.json"))?;
                 if !previous.manifest.is_empty() {
@@ -630,7 +641,7 @@ impl Layout {
             Some(tx) => tx,
             None => self.transaction(&next.transaction)?,
         };
-        let dir = self.base.join("transactions").join(&next.transaction);
+        let dir = self.transactions()?.join(&next.transaction);
         ensure!(
             staging.path() == dir && existing_dir(&dir)?,
             "invalid staging directory"
@@ -670,7 +681,11 @@ impl Layout {
         ensure!(!crate::steam::running()?, "Игра уже запущена.");
         check(cancel)?;
         self.validate_storage()?;
+        #[cfg(test)]
+        faults::mark("staged");
         atomic(&pending, &journal)?;
+        #[cfg(test)]
+        faults::mark("pending");
         // From here on only commit or recovery may remove the transaction.
         let _ = staging.keep();
         let apply = (|| -> Result<()> {
@@ -678,13 +693,19 @@ impl Layout {
                 let path = safe_join(&self.base.join("stock"), &hash, true)?;
                 let tmp = tempfile::TempPath::try_from_path(dir.join(format!("stock-{hash}")))?;
                 tmp.persist_noclobber(path)?;
+                #[cfg(test)]
+                faults::mark("stock");
             }
             if addon {
                 ensure!(!crate::steam::running()?, "Игра уже запущена.");
                 if tx.old_addon {
                     fs::rename(self.addon(), dir.join("old-addon"))?;
+                    #[cfg(test)]
+                    faults::mark("old-addon");
                 }
                 fs::rename(dir.join("addon"), self.addon())?;
+                #[cfg(test)]
+                faults::mark("addon");
             }
             for (n, op) in tx.ops.iter().enumerate() {
                 let file = safe_join(&self.game, &op.target, true)?;
@@ -694,13 +715,19 @@ impl Layout {
                 );
                 ensure!(!crate::steam::running()?, "Игра уже запущена.");
                 if op.was.is_some() {
-                    fs::rename(&file, dir.join(format!("old-{n}")))?
+                    fs::rename(&file, dir.join(format!("old-{n}")))?;
+                    #[cfg(test)]
+                    faults::mark("old-file");
                 }
                 if op.new.is_some() {
-                    fs::rename(dir.join(format!("new-{n}")), file)?
+                    fs::rename(dir.join(format!("new-{n}")), file)?;
+                    #[cfg(test)]
+                    faults::mark("new-file");
                 }
             }
             atomic(&self.base.join("active.json"), &state)?;
+            #[cfg(test)]
+            faults::mark("active");
             Ok(())
         })();
         if let Err(e) = apply {
@@ -708,7 +735,11 @@ impl Layout {
             bail!("Установка отменена. Предыдущая версия восстановлена. {e}")
         }
         self.retain_previous(&tx.id)?;
+        #[cfg(test)]
+        faults::mark("previous");
         fs::remove_file(pending)?;
+        #[cfg(test)]
+        faults::mark("done");
         Ok(())
     }
     // Only discard staging trees with generated IDs after a successful commit. Stock originals and

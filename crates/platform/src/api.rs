@@ -681,6 +681,10 @@ impl Api {
         installed: &Installed,
         build: &str,
     ) -> Result<Launch> {
+        ensure!(
+            installed.project() == crate::catalog::LEGACY_PROJECT,
+            "Для этого проекта нужен проектный допуск."
+        );
         let body = Self::gate_request(server, device, installed, build)?;
         self.json(self.post("session").json(&body)).await
     }

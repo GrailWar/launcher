@@ -24,7 +24,8 @@ fn main() {
             app.manage(uninstall::app_guard(&root)?);
             let account = Account::new(&root, "launcher")?;
             let (hub, view, status) = Hub::create(root)?;
-            if gw_platform::engine::needs_recovery(&hub.root) {
+            if gw_platform::adapter::needs_recovery(&hub.root) {
+                *hub.recovery.lock() = model::Recovery::Restoring;
                 actions::watch_game(
                     app.handle().clone(),
                     hub.clone(),
