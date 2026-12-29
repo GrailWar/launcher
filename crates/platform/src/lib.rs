@@ -1,6 +1,7 @@
 //! Shared launcher, distribution and publisher services.
 mod activation;
 pub mod api;
+pub mod catalog;
 pub mod download;
 pub mod engine;
 pub mod graphics;

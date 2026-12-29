@@ -1,3 +1,4 @@
+use crate::catalog::{Assignment, CONTENT, MAX_ASSIGNMENT, VerifiedBuild, channel_valid};
 use crate::identity::{Device, random_id};
 use crate::install::Installed;
 use anyhow::{Context, Result, bail, ensure};
@@ -12,6 +13,75 @@ use std::{
 };
 use url::Url;
 use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProjectCard {
+    pub project_id: String,
+    pub game_id: String,
+    pub adapter_id: String,
+    pub name: String,
+    pub game_name: String,
+    pub state: String,
+    pub revision: u64,
+    pub cover: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+impl ProjectCard {
+    pub fn cover_hash(&self) -> Option<&str> {
+        self.cover_url
+            .as_deref()?
+            .strip_prefix(CONTENT)?
+            .strip_prefix("artwork/")?
+            .strip_suffix(".webp")
+            .filter(|h| gwp::is_hash(h))
+    }
+    fn valid(&self) -> bool {
+        let label = |s: &str| {
+            !s.trim().is_empty() && s.chars().count() <= 96 && !s.chars().any(char::is_control)
+        };
+        gwp::valid_id(&self.project_id)
+            && gwp::valid_id(&self.game_id)
+            && gwp::valid_id(&self.adapter_id)
+            && label(&self.name)
+            && label(&self.game_name)
+            && self.revision > 0
+            && matches!(self.state.as_str(), "active" | "preview" | "maintenance")
+            && self.channels.len() <= 3
+            && self.channels.iter().all(|c| channel_valid(c))
+            && self.capabilities.len() <= 16
+            && self.capabilities.iter().all(|s| gwp::valid_id(s))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ProjectDirectory {
+    pub projects: Vec<ProjectCard>,
+    etag: String,
+    account: String,
+}
+#[derive(Deserialize)]
+struct ProjectList {
+    schema: u32,
+    projects: Vec<ProjectCard>,
+}
+#[derive(Deserialize)]
+struct ServerList {
+    schema: u32,
+    project_id: String,
+    servers: Vec<Server>,
+}
+
+pub enum PublicationRequest<'a> {
+    Info,
+    Catalog,
+    Build,
+    Candidate(&'a str),
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PlayRight {
@@ -297,6 +367,173 @@ impl Api {
     pub fn account_key(&self) -> String {
         gwp::digest(self.token.as_bytes())
     }
+    pub(crate) fn v2(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        let r = self
+            .http
+            .request(method, format!("{}/api/v2/{path}", self.trust.origin));
+        if self.logged_in() {
+            r.bearer_auth(self.token.as_str())
+        } else {
+            r
+        }
+    }
+    pub async fn projects(&self, previous: &ProjectDirectory) -> Result<ProjectDirectory> {
+        let mut r = self.v2(reqwest::Method::GET, "projects");
+        let account = self.account_key();
+        let conditional = previous.account == account && !previous.etag.is_empty();
+        if conditional {
+            r = r.header(reqwest::header::IF_NONE_MATCH, &previous.etag);
+        }
+        let response = r.send().await?;
+        if conditional && response.status() == StatusCode::NOT_MODIFIED {
+            return Ok(previous.clone());
+        }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| s.len() <= 80)
+            .unwrap_or_default()
+            .to_owned();
+        let mut body: ProjectList = serde_json::from_slice(&checked(response, 256 << 10).await?)?;
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            body.schema == 2
+                && body.projects.len() <= 64
+                && body
+                    .projects
+                    .iter()
+                    .all(|p| p.valid() && seen.insert(&p.project_id)),
+            "Получен несовместимый список проектов."
+        );
+        for p in &mut body.projects {
+            if p.cover_hash().is_none() {
+                p.cover_url = None
+            }
+            if !matches!(p.cover.as_str(), "grailwar" | "enua") {
+                p.cover.clear()
+            }
+        }
+        Ok(ProjectDirectory {
+            projects: body.projects,
+            etag,
+            account,
+        })
+    }
+    pub async fn project_servers(&self, id: &str) -> Result<Vec<Server>> {
+        ensure!(gwp::valid_id(id), "Проверьте ID проекта.");
+        let result: ServerList = self
+            .json(
+                self.v2(reqwest::Method::GET, &format!("projects/{id}/servers"))
+                    .timeout(Duration::from_secs(8)),
+            )
+            .await?;
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            result.schema == 2
+                && result.project_id == id
+                && result.servers.len() <= 256
+                && result.servers.iter().all(|s| gwp::valid_id(&s.id)
+                    && s.id.len() <= 48
+                    && seen.insert(&s.id)
+                    && channel_valid(&s.channel)),
+            "Некорректный список серверов."
+        );
+        Ok(result.servers)
+    }
+
+    // Keep the bearer inside this client. Only the private desktop application
+    // obtains a token for the preparation endpoints. Activation is CMS-only.
+    pub async fn publication<T: DeserializeOwned>(
+        &self,
+        project: &str,
+        request: PublicationRequest<'_>,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        ensure!(
+            self.logged_in() && self.scope == "publisher" && gwp::valid_id(project),
+            "Нет доступа к проекту."
+        );
+        let resource = match request {
+            PublicationRequest::Info => {
+                return self
+                    .json(self.v2(
+                        reqwest::Method::GET,
+                        &format!("projects/{project}/publication"),
+                    ))
+                    .await;
+            }
+            PublicationRequest::Catalog => "catalogs".into(),
+            PublicationRequest::Build => "builds".into(),
+            PublicationRequest::Candidate(c) if channel_valid(c) => {
+                format!("channels/{c}/candidates")
+            }
+            _ => bail!("Неизвестный канал."),
+        };
+        self.json(
+            self.v2(
+                reqwest::Method::POST,
+                &format!("projects/{project}/{resource}"),
+            )
+            .json(body),
+        )
+        .await
+    }
+    pub async fn project_release(&self, project: &str, server: &Server) -> Result<VerifiedBuild> {
+        ensure!(
+            self.logged_in()
+                && self.scope == "launcher"
+                && gwp::valid_id(project)
+                && gwp::valid_id(&server.id)
+                && channel_valid(&server.channel)
+                && server.generation > 0,
+            "Нет доступного выпуска."
+        );
+        let get = |item: &str| {
+            self.v2(reqwest::Method::GET, &format!("projects/{project}/{item}"))
+                .query(&[("server", &server.id)])
+        };
+        let env: Envelope = serde_json::from_slice(
+            &checked(get("assignment").send().await?, 2 * MAX_ASSIGNMENT).await?,
+        )?;
+        let assignment = Assignment::verify(
+            &env,
+            &self.trust,
+            project,
+            &server.channel,
+            server.generation,
+        )?;
+        let cached = read_metadata(
+            &self.root,
+            &format!("releases/{}.json", assignment.runtime_envelope_sha256),
+            2 * gwp::MAX_MANIFEST,
+        )
+        .filter(|bytes| digest(bytes) == assignment.runtime_envelope_sha256);
+        let raw = match cached {
+            Some(raw) => raw,
+            None => checked(get("manifest").send().await?, 2 * gwp::MAX_MANIFEST).await?,
+        };
+        let build = assignment.bind(&self.trust, raw)?;
+        for (i, r) in build.assignment.catalog_refs.iter().enumerate() {
+            let catalog = &r.catalog_id;
+            let rel = format!("projects/{project}/catalogs/{catalog}.json");
+            if let Some(raw) = read_metadata(&self.root, &rel, 2 * gwp::MAX_CATALOG)
+                && let Ok(env) = serde_json::from_slice(&raw)
+                && build.check_catalog(&self.trust, i, &env).is_ok()
+            {
+                continue;
+            }
+            let bytes = checked(
+                get(&format!("catalogs/{catalog}")).send().await?,
+                2 * gwp::MAX_CATALOG,
+            )
+            .await?;
+            let descriptor: Envelope = serde_json::from_slice(&bytes)?;
+            build.check_catalog(&self.trust, i, &descriptor)?;
+            gw_session::atomic(&gwp::safe_join(&self.root, &rel, true)?, &bytes)?;
+        }
+        Ok(build)
+    }
     fn server_request(&self, endpoint: &str) -> RequestBuilder {
         if self.logged_in() && self.scope == "launcher" {
             self.get(endpoint)
@@ -499,6 +736,19 @@ impl Api {
         .await?;
         Ok(())
     }
+}
+
+fn read_metadata(root: &Path, rel: &str, max: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let path = gwp::safe_join(root, rel, false).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > max as u64 {
+        return None;
+    }
+    let mut buffer = Vec::with_capacity(size as usize);
+    file.take(max as u64 + 1).read_to_end(&mut buffer).ok()?;
+    (buffer.len() <= max).then_some(buffer)
 }
 
 #[cfg(all(test, windows))]

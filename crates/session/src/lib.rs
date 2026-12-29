@@ -39,7 +39,7 @@ impl Trust {
         c.trusted_packagers()?;
         Ok(c)
     }
-    fn trusted_packagers(&self) -> Result<Vec<VerifyingKey>> {
+    pub fn trusted_packagers(&self) -> Result<Vec<VerifyingKey>> {
         let keys = self
             .package_keys
             .iter()
