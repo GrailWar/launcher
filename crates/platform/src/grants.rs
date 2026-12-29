@@ -113,8 +113,7 @@ impl Api {
         let m = &installed.manifest;
         ensure!(
             server.joinable()
-                && gwp::valid_id(&server.id)
-                && server.id.len() <= 48
+                && server.valid_id()
                 && channel_valid(&server.channel)
                 && server.channel == m.channel
                 && valid_project(installed.project()),

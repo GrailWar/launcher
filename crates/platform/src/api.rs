@@ -1,8 +1,7 @@
-use crate::catalog::{Assignment, CONTENT, MAX_ASSIGNMENT, VerifiedBuild, channel_valid};
+use crate::catalog::{CONTENT, channel_valid};
 use crate::identity::{Device, random_id};
 use anyhow::{Context, Result, bail, ensure};
 use gw_session::{Trust, VERSION, seal, unseal};
-use gwp::{Envelope, Manifest, digest};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -14,6 +13,9 @@ use url::Url;
 use zeroize::Zeroizing;
 
 mod accounts;
+mod releases;
+#[cfg(test)]
+mod tests;
 pub use accounts::{AccountAction, Provider};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -147,6 +149,9 @@ pub struct Server {
     pub play: Option<PlayRight>,
 }
 impl Server {
+    pub(crate) fn valid_id(&self) -> bool {
+        self.id.len() <= 48 && gwp::valid_id(&self.id) && !self.id.contains('_')
+    }
     pub fn online(&self) -> Option<gw_presence::Online> {
         if self.state == "OFFLINE" {
             return None;
@@ -252,6 +257,7 @@ pub struct Api {
     http: Client,
     pub trust: Trust,
     token: Zeroizing<String>,
+    assignment: releases::AssignmentCache,
     root: PathBuf,
     scope: String,
     provider: Provider,
@@ -384,6 +390,7 @@ impl Api {
                 .build()?,
             trust,
             token: Zeroizing::new(token),
+            assignment: Default::default(),
             root: root.to_path_buf(),
             scope: scope.into(),
             provider,
@@ -482,17 +489,19 @@ impl Api {
         if self.scope == "launcher" && response.status() == StatusCode::NOT_FOUND {
             return Ok(ProjectDirectory::legacy());
         }
-        if conditional && response.status() == StatusCode::NOT_MODIFIED {
+        if response.status() == StatusCode::NOT_MODIFIED {
+            ensure!(
+                conditional && releases::etag(&response) == Some(previous.etag.as_str()),
+                "Не удалось подтвердить актуальность списка проектов."
+            );
             return Ok(previous.clone());
         }
-        let etag = response
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| s.len() <= 80)
-            .unwrap_or_default()
-            .to_owned();
-        let mut body: ProjectList = serde_json::from_slice(&checked(response, 256 << 10).await?)?;
+        let tag = releases::etag(&response).map(str::to_owned);
+        let bytes = checked(response, 256 << 10).await?;
+        let etag = tag
+            .filter(|tag| *tag == releases::document_tag(&bytes))
+            .unwrap_or_default();
+        let mut body: ProjectList = serde_json::from_slice(&bytes)?;
         let mut seen = std::collections::BTreeSet::new();
         ensure!(
             body.schema == 2
@@ -530,10 +539,10 @@ impl Api {
             result.schema == 2
                 && result.project_id == id
                 && result.servers.len() <= 256
-                && result.servers.iter().all(|s| gwp::valid_id(&s.id)
-                    && s.id.len() <= 48
-                    && seen.insert(&s.id)
-                    && channel_valid(&s.channel)),
+                && result
+                    .servers
+                    .iter()
+                    .all(|s| s.valid_id() && seen.insert(&s.id) && channel_valid(&s.channel)),
             "Некорректный список серверов."
         );
         Ok(result.servers)
@@ -578,60 +587,6 @@ impl Api {
             .json(body),
         )
         .await
-    }
-    pub async fn project_release(&self, project: &str, server: &Server) -> Result<VerifiedBuild> {
-        ensure!(
-            self.steam_login()
-                && crate::projects::valid_project(project)
-                && gwp::valid_id(&server.id)
-                && channel_valid(&server.channel)
-                && server.generation > 0,
-            "Нет доступного выпуска."
-        );
-        let get = |item: &str| {
-            self.v2(reqwest::Method::GET, &format!("projects/{project}/{item}"))
-                .query(&[("server", &server.id)])
-        };
-        let env: Envelope = serde_json::from_slice(
-            &checked(get("assignment").send().await?, 2 * MAX_ASSIGNMENT).await?,
-        )?;
-        let assignment = Assignment::verify(
-            &env,
-            &self.trust,
-            project,
-            &server.channel,
-            server.generation,
-        )?;
-        let cached = read_metadata(
-            &self.root,
-            &format!("releases/{}.json", assignment.runtime_envelope_sha256),
-            2 * gwp::MAX_MANIFEST,
-        )
-        .filter(|bytes| digest(bytes) == assignment.runtime_envelope_sha256);
-        let raw = match cached {
-            Some(raw) => raw,
-            None => checked(get("manifest").send().await?, 2 * gwp::MAX_MANIFEST).await?,
-        };
-        let build = assignment.bind(&self.trust, raw)?;
-        for (i, r) in build.assignment.catalog_refs.iter().enumerate() {
-            let catalog = &r.catalog_id;
-            let rel = format!("projects/{project}/catalogs/{catalog}.json");
-            if let Some(raw) = read_metadata(&self.root, &rel, 2 * gwp::MAX_CATALOG)
-                && let Ok(env) = serde_json::from_slice(&raw)
-                && build.check_catalog(&self.trust, i, &env).is_ok()
-            {
-                continue;
-            }
-            let bytes = checked(
-                get(&format!("catalogs/{catalog}")).send().await?,
-                2 * gwp::MAX_CATALOG,
-            )
-            .await?;
-            let descriptor: Envelope = serde_json::from_slice(&bytes)?;
-            build.check_catalog(&self.trust, i, &descriptor)?;
-            gw_session::atomic(&gwp::safe_join(&self.root, &rel, true)?, &bytes)?;
-        }
-        Ok(build)
     }
     fn server_request(&self, endpoint: &str) -> RequestBuilder {
         if self.steam_login() {
@@ -696,6 +651,7 @@ impl Api {
             );
         }
         self.token = Zeroizing::new(String::new());
+        self.assignment = Default::default();
         self.provider = Provider::Steam;
         self.legacy_publisher = false;
         Ok(())
@@ -728,34 +684,6 @@ impl Api {
         let r: Reply = self.json(self.post("device").json(device)).await?;
         Ok(r.device)
     }
-    pub async fn manifest(&self, channel: &str) -> Result<Option<(Envelope, Manifest)>> {
-        ensure!(
-            self.provider == Provider::Steam,
-            "Для Garry’s Mod войдите через Steam."
-        );
-        ensure!(
-            matches!(channel, "development" | "testing" | "production"),
-            "Неизвестный канал."
-        );
-        let r = self
-            .get("manifest")
-            .query(&[("channel", channel)])
-            .send()
-            .await?;
-        if r.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let env: Envelope = serde_json::from_slice(&checked(r, gwp::MAX_MANIFEST * 2).await?)?;
-        let keys = self.trust.keys()?;
-        ensure!(
-            !keys.is_empty(),
-            "В сборке отсутствует доверенный ключ выпусков GrailWar."
-        );
-        let m = env
-            .verify(&keys, channel, 1)
-            .context("Проверка подписи манифеста не пройдена.")?;
-        Ok(Some((env, m)))
-    }
     pub async fn diagnostic(&self, code: &str) -> Result<()> {
         ensure!(self.steam_login(), "Нет доступа к диагностике.");
         checked(
@@ -768,19 +696,6 @@ impl Api {
         .await?;
         Ok(())
     }
-}
-
-fn read_metadata(root: &Path, rel: &str, max: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let path = gwp::safe_join(root, rel, false).ok()?;
-    let file = std::fs::File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    if size > max as u64 {
-        return None;
-    }
-    let mut buffer = Vec::with_capacity(size as usize);
-    file.take(max as u64 + 1).read_to_end(&mut buffer).ok()?;
-    (buffer.len() <= max).then_some(buffer)
 }
 
 #[cfg(all(test, windows))]
@@ -830,7 +745,7 @@ fn publisher_dpapi_reopen_without_network() -> Result<()> {
     let mut reopened = Api::new(root, "publisher")?;
     // Must complete on the first poll, without even a Tokio network runtime.
     assert!(reopened.resume_publisher().now_or_never().unwrap()?);
-    assert_eq!(reopened.account_key(), digest(&token));
+    assert_eq!(reopened.account_key(), gwp::digest(&token));
     fs::copy(&file, root.join("launcher.bin"))?;
     assert!(!Api::new(root, "launcher")?.logged_in());
     reopened.forget_login()?;

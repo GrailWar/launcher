@@ -122,7 +122,7 @@ impl Api {
             "Проверьте способ входа."
         );
         let secret = Zeroizing::new(random_id());
-        let verifier = digest(secret.as_bytes());
+        let verifier = gwp::digest(secret.as_bytes());
         let request = if legacy {
             self.http
                 .post(self.url("pair"))
@@ -190,6 +190,7 @@ impl Api {
         }
         let mut candidate = self.clone();
         candidate.provider = p.provider;
+        candidate.assignment = Default::default();
         candidate.token = Zeroizing::new(
             v.token
                 .filter(|t| gwp::is_hash(t))
