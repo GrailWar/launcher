@@ -4,8 +4,8 @@ import {icon} from './icons'
 import './common.css'
 export {invoke,icon}
 export {listen} from '@tauri-apps/api/event'
-export type Profile={steam:string,name:string,staff:boolean,scope:string}
-type Pair={id:string,code:string,expires:number}
+export type Provider='steam'|'microsoft'
+export type Profile={steam:string,name:string,staff:boolean,scope:string,account_id?:string,provider?:Provider,providers?:Provider[],links_enabled?:boolean}
 export const $=<T extends HTMLElement=HTMLElement>(selector:string,root:ParentNode=document)=>root.querySelector<T>(selector)!
 export const esc=(text:unknown)=>String(text??'').replace(/[<>"'&]/g,c=>({'<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','&':'&amp;'}[c]!))
 export function html(node:HTMLElement,text:string){
@@ -66,7 +66,8 @@ const errors:[RegExp,string][]=[
   [/видеокарт|видеодрайвер/i,'Проверьте совместимость видеокарты и обновите драйвер.'],
   [/конфликт модул|зависимости|состав модул|настройки изменились/i,'Проверьте выбор модулей в настройках.'],
   [/несовместим|сборк|не подходит|ветка garry/i,'Эта сборка игры не поддерживается. Проверьте обновления в Steam.'],
-  [/срок авторизации|войдите|подтверждени[яе].*ист[её]к/i,'Войдите через Steam ещё раз.'],
+  [/уже привязан|список привязок/i,'Не удалось изменить привязку. Проверьте, к какому профилю подключён этот способ входа.'],
+  [/срок авторизации|войдите|подтверждени[яе].*ист[её]к/i,'Войдите в GrailWar ещё раз.'],
   [/недостаточно прав|доступ запрещ[её]н/i,'Для этого действия недостаточно прав.'],
   [/назначени|подтверждённой игры|доступная игра изменилась/i,'Проверьте запись на игру и обновите список серверов.'],
   [/временно недоступ|не удалось загрузить/i,'Игровые ресурсы временно недоступны. Повторите загрузку позже.'],
@@ -92,31 +93,12 @@ export function hide(){if(modal().open)modal().close()}
 export function confirmAction(title:string,copy:string,button:string,actionId:string,cls=''){
   show(title,`<p>${esc(copy)}</p><div class="row end">${action('back','Отмена',undefined,'lite')}${action(actionId,button,undefined,cls||'primary')}</div>`,'compact')
 }
-export const profileView=(p:Profile)=>`<div class="profile-line">${icon('steam',34)}<div><b>${esc(p.name||p.steam)}</b><span>Steam ID · ${esc(p.steam)}</span></div></div>`
+const profileName=(p:Profile)=>p.name||p.steam||(p.provider==='microsoft'?'Microsoft':'GrailWar')
+export const profileView=(p:Profile)=>`<div class="profile-line">${icon(p.provider==='microsoft'?'user':'steam',34)}<div><b>${esc(profileName(p))}</b><span>${p.provider==='microsoft'?'Вход через Microsoft':`Steam ID · ${esc(p.steam)}`}</span></div></div>`
 export function profileButton(p:Profile|null){
-  html($('#account'),p?`<span class="avatar">${esc((p.name||'GW').slice(0,1).toUpperCase())}</span><b>${esc(p.name||p.steam)}</b>${icon('down',15)}`:icon('user',19)+'Профиль')
+  html($('#account'),p?`<span class="avatar">${esc(profileName(p).slice(0,1).toUpperCase())}</span><b>${esc(profileName(p))}</b>${icon('down',15)}`:icon('user',19)+'Профиль')
 }
 export const openPage=(kind:string,slug?:string)=>invoke<void>('page',{kind,slug:slug||null})
-let flow=0
-export async function connect(onSuccess:(p:Profile)=>void){
-  const n=++flow
-  show('Вход через Steam',`<p>Запрашиваем подтверждение у grailwar.ru…</p>`,'compact')
-  modal().onclose=()=>{flow++;modal().onclose=null}
-  try {
-    const pair=await invoke<Pair>('login')
-    if(n!==flow)return
-    show('Подтвердите вход',`<p>Сверьте код в браузере и подтвердите вход через Steam на сайте GrailWar.</p>
-      <div class="code">${esc(pair.code)}</div><p class="muted">Если код отличается, закройте страницу и отмените вход.</p>
-      <div class="row end">${action('back','Отменить',undefined,'lite')}</div>`,'compact')
-    while(n===flow && Date.now()<pair.expires*1000){
-      await new Promise(resolve=>setTimeout(resolve,2400))
-      if(n!==flow)return
-      const p=await invoke<Profile|null>('exchange',{id:pair.id})
-      if(p){hide();onSuccess(p);return}
-    }
-    if(n===flow)throw new Error('Время подтверждения истекло. Начните вход заново.')
-  }catch(e){if(n===flow){hide();fail(e)}}
-}
 export function init(handler:(action:string,node:HTMLElement)=>Promise<void>|void,closeTitle?:()=>boolean){
   document.body.insertAdjacentHTML('beforeend',`<dialog id="modal" aria-labelledby="modal-title"></dialog><div id="toast" role="status" hidden></div>`)
   modal().addEventListener('click',e=>{

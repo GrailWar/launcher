@@ -778,6 +778,9 @@ pub async fn state_events(app: AppHandle, hub: Arc<Hub>) {
 
 async fn catalog(h: &Hub, account: &Account, id: &str) -> Reply<(Bootstrap, gwp::Manifest)> {
     let api = account.api.read().await.clone();
+    if !api.steam_login() {
+        return Err("Для Garry’s Mod войдите через Steam.".into());
+    }
     let (boot, settings) = {
         let l = h.library.lock();
         l.require_selected(id).map_err(error)?;

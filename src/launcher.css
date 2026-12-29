@@ -58,6 +58,14 @@
 .avatar{background:#1b324d;color:#dcf2ff;border-color:#85bcee77}
 .primary,.primary:hover{color:#071321;background:#98d5ff}
 .code{border-color:#8cc9ff44;background:#8cc9ff09}
+.sign-options{display:grid;gap:12px}
+.sign-options small,.identity-link small{color:var(--muted);font-size:13px;line-height:1.55}
+.identity-link{padding:14px 0;margin:0 0 20px;border-block:1px solid var(--line)}
+.identity-link .icon{color:var(--gold);margin-right:8px}
+.identity-link small{display:block;padding-left:30px}
+.account-id{font-size:13px;color:var(--muted)}
+.account-id span{display:block;color:var(--text);font-family:monospace}
+.profile-line>div{min-width:0;overflow-wrap:anywhere}
 .pref select{max-width:235px}
 .settings .row.end,.settings .row.between>.row{margin-left:auto}
 main{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;padding-left:clamp(40px,6vw,150px)}

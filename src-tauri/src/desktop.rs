@@ -1,5 +1,5 @@
 //! Launcher account, file dialog and trusted site navigation commands.
-use gw_platform::api::{Api, Pairing, Pending, Profile};
+use gw_platform::api::{AccountAction, Api, Pairing, Pending, Profile, Provider};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -50,16 +50,36 @@ pub async fn profile(account: State<'_, Account>) -> Reply<Option<Profile>> {
     api.me().await.map(Some).map_err(error)
 }
 #[tauri::command]
-pub async fn login(app: AppHandle, account: State<'_, Account>) -> Reply<Pairing> {
-    let mut pending = account.pending.lock().await;
+pub async fn login_providers(account: State<'_, Account>) -> Reply<Vec<Provider>> {
     let api = account.api.read().await.clone();
-    let p = api.pair().await.map_err(error)?;
+    api.login_providers().await.map_err(error)
+}
+#[tauri::command]
+pub async fn login(
+    app: AppHandle,
+    account: State<'_, Account>,
+    state: State<'_, std::sync::Arc<crate::model::Hub>>,
+    provider: Provider,
+    action: AccountAction,
+) -> Reply<Pairing> {
+    let mut pending = account.pending.lock().await;
+    state.can_switch_account().map_err(error)?;
+    let api = account.api.read().await.clone();
+    let p = api.begin_account(provider, action).await.map_err(error)?;
     app.opener()
         .open_url(&p.data.url, None::<&str>)
         .map_err(error)?;
     let display = p.data.clone();
     *pending = Some(p);
     Ok(display)
+}
+#[tauri::command]
+pub async fn cancel_login(account: State<'_, Account>, id: String) -> Reply<()> {
+    let mut pending = account.pending.lock().await;
+    if pending.as_ref().is_some_and(|p| p.data.id == id) {
+        *pending = None;
+    }
+    Ok(())
 }
 #[tauri::command]
 pub async fn exchange(
@@ -78,7 +98,9 @@ pub async fn exchange(
     let mut api = current.clone();
     let profile = api.exchange(p).await.map_err(error)?;
     if profile.is_some() {
-        state.account_changed(&app, api.account_key());
+        if current.account_key() != api.account_key() {
+            state.account_changed(&app, api.account_key());
+        }
         *current = api;
         *pending = None;
     }

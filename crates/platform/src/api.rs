@@ -14,6 +14,9 @@ use std::{
 use url::Url;
 use zeroize::Zeroizing;
 
+mod accounts;
+pub use accounts::{AccountAction, Provider};
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ProjectCard {
     pub project_id: String,
@@ -198,12 +201,22 @@ impl Bootstrap {
             .context("Здесь нет подтверждённой игры или назначения. Обновите список серверов.")
     }
 }
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Profile {
     pub steam: String,
     pub name: String,
     pub scope: String,
     pub staff: bool,
+    #[serde(default)]
+    schema: u8,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub provider: Provider,
+    #[serde(default)]
+    pub providers: Vec<Provider>,
+    #[serde(default)]
+    pub links_enabled: bool,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -241,6 +254,7 @@ pub struct Api {
     token: Zeroizing<String>,
     root: PathBuf,
     scope: String,
+    provider: Provider,
     legacy_publisher: bool,
 }
 // Old clients sealed just a token. Only a successful /me response can migrate
@@ -248,13 +262,21 @@ pub struct Api {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum LocalLogin {
-    Scoped { scope: String, token: String },
+    Scoped {
+        scope: String,
+        token: String,
+        #[serde(default)]
+        provider: Provider,
+    },
     Legacy(String),
 }
 #[derive(Clone)]
 pub struct Pending {
     pub data: Pairing,
     secret: Zeroizing<String>,
+    provider: Provider,
+    action: AccountAction,
+    owner: String,
 }
 pub fn allowed_page(origin: &str, absolute: &str) -> Result<Url> {
     let u = Url::parse(absolute)?;
@@ -335,13 +357,21 @@ impl Api {
         ensure!(matches!(scope, "launcher" | "publisher"), "invalid scope");
         let trust = Trust::load()?;
         let path = root.join(format!("{scope}.bin"));
-        let (token, legacy_publisher) = match unseal::<LocalLogin>(&path) {
+        let (token, provider, legacy_publisher) = match unseal::<LocalLogin>(&path) {
             Ok(LocalLogin::Scoped {
                 scope: saved,
                 token,
-            }) if saved == scope && gwp::is_hash(&token) => (token, false),
-            Ok(LocalLogin::Legacy(token)) if gwp::is_hash(&token) => (token, scope == "publisher"),
-            _ => (String::new(), false),
+                provider,
+            }) if saved == scope
+                && gwp::is_hash(&token)
+                && (scope == "launcher" || provider == Provider::Steam) =>
+            {
+                (token, provider, false)
+            }
+            Ok(LocalLogin::Legacy(token)) if gwp::is_hash(&token) => {
+                (token, Provider::Steam, scope == "publisher")
+            }
+            _ => (String::new(), Provider::Steam, false),
         };
         let builder = Client::builder();
         Ok(Self {
@@ -356,6 +386,7 @@ impl Api {
             token: Zeroizing::new(token),
             root: root.to_path_buf(),
             scope: scope.into(),
+            provider,
             legacy_publisher,
         })
     }
@@ -375,6 +406,9 @@ impl Api {
     fn save_login(&mut self, profile: &Profile) -> Result<()> {
         ensure!(
             profile.scope == self.scope
+                && profile.provider == self.provider
+                && (self.provider == Provider::Steam
+                    || (self.scope == "launcher" && profile.valid_account(self.provider)))
                 && (self.scope != "publisher" || profile.staff)
                 && gwp::is_hash(&self.token),
             "Нет подтверждённого доступа к приложению."
@@ -383,12 +417,15 @@ impl Api {
         struct Login<'a> {
             scope: &'a str,
             token: &'a str,
+            #[serde(skip_serializing_if = "Provider::is_steam")]
+            provider: Provider,
         }
         seal(
             &self.root.join(format!("{}.bin", self.scope)),
             &Login {
                 scope: &self.scope,
                 token: &self.token,
+                provider: self.provider,
             },
         )?;
         self.legacy_publisher = false;
@@ -398,14 +435,18 @@ impl Api {
         format!("{}/api/v1/client/{path}", self.trust.origin)
     }
     pub(crate) fn get(&self, path: &str) -> RequestBuilder {
-        self.http
-            .get(self.url(path))
-            .bearer_auth(self.token.as_str())
+        self.legacy_request(reqwest::Method::GET, path)
     }
     pub(crate) fn post(&self, path: &str) -> RequestBuilder {
-        self.http
-            .post(self.url(path))
-            .bearer_auth(self.token.as_str())
+        self.legacy_request(reqwest::Method::POST, path)
+    }
+    fn legacy_request(&self, method: reqwest::Method, path: &str) -> RequestBuilder {
+        let r = self.http.request(method, self.url(path));
+        if self.provider == Provider::Steam {
+            r.bearer_auth(self.token.as_str())
+        } else {
+            r
+        }
     }
     pub async fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let response = req
@@ -539,8 +580,7 @@ impl Api {
     }
     pub async fn project_release(&self, project: &str, server: &Server) -> Result<VerifiedBuild> {
         ensure!(
-            self.logged_in()
-                && self.scope == "launcher"
+            self.steam_login()
                 && crate::projects::valid_project(project)
                 && gwp::valid_id(&server.id)
                 && channel_valid(&server.channel)
@@ -593,7 +633,7 @@ impl Api {
         Ok(build)
     }
     fn server_request(&self, endpoint: &str) -> RequestBuilder {
-        if self.logged_in() && self.scope == "launcher" {
+        if self.steam_login() {
             self.get(endpoint)
         } else {
             self.http.get(self.url(endpoint))
@@ -612,51 +652,32 @@ impl Api {
         .await
     }
     pub async fn pair(&self) -> Result<Pending> {
-        let secret = Zeroizing::new(random_id());
-        let data: Pairing = self
-            .json(
-                self.http
-                    .post(self.url("pair"))
-                    .json(&json!({"scope":self.scope,"verifier":digest(secret.as_bytes())})),
-            )
-            .await?;
-        let url = allowed_page(&self.trust.origin, &data.url)?;
-        ensure!(
-            url.path() == "/client/confirm"
-                && data.id.len() == 32
-                && data.id.bytes().all(|b| b.is_ascii_hexdigit())
-                && data.code == data.id[..8].to_uppercase()
-                && url.query() == Some(&format!("id={}", data.id)),
-            "Проверьте ссылку входа."
-        );
-        Ok(Pending { data, secret })
-    }
-    pub async fn exchange(&mut self, p: &Pending) -> Result<Option<Profile>> {
-        let v: Exchange = self
-            .json(
-                self.http
-                    .post(self.url("exchange"))
-                    .json(&json!({"id":p.data.id,"secret":p.secret.as_str()})),
-            )
-            .await?;
-        if v.pending {
-            return Ok(None);
-        }
-        let mut candidate = self.clone();
-        candidate.token = Zeroizing::new(
-            v.token
-                .filter(|t| gwp::is_hash(t))
-                .context("Нет токена входа.")?,
-        );
-        let profile = candidate.me().await?;
-        candidate.save_login(&profile)?;
-        *self = candidate;
-        Ok(Some(profile))
+        self.begin_account(Provider::Steam, AccountAction::Login)
+            .await
     }
     pub async fn me(&self) -> Result<Profile> {
-        ensure!(!self.token.is_empty(), "Войдите через Steam.");
+        ensure!(!self.token.is_empty(), "Войдите в GrailWar.");
+        if self.scope == "launcher" {
+            let result = self
+                .json::<Profile>(self.v2(reqwest::Method::GET, "me"))
+                .await;
+            match result {
+                Ok(v) => {
+                    ensure!(
+                        v.valid_account(self.provider),
+                        "Проверьте способ входа в профиль."
+                    );
+                    return Ok(v);
+                }
+                Err(e) if self.provider == Provider::Steam && http_status(&e) == Some(404) => (),
+                Err(e) => return Err(e),
+            }
+        }
         let v: Profile = self.json(self.get("me")).await?;
-        ensure!(v.scope == self.scope, "Неверная область авторизации.");
+        ensure!(
+            v.scope == self.scope && v.provider == Provider::Steam,
+            "Неверная область авторизации."
+        );
         ensure!(
             v.scope != "publisher" || v.staff,
             "Для доступа к Publisher обратитесь к владельцу проекта."
@@ -674,15 +695,16 @@ impl Api {
             );
         }
         self.token = Zeroizing::new(String::new());
+        self.provider = Provider::Steam;
         self.legacy_publisher = false;
         Ok(())
     }
     pub async fn logout(&mut self) -> Result<()> {
-        let response = self
-            .post("logout")
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
+        let request = match self.provider {
+            Provider::Steam => self.post("logout"),
+            Provider::Microsoft => self.v2(reqwest::Method::POST, "auth/logout"),
+        };
+        let response = request.timeout(Duration::from_secs(5)).send().await;
         self.forget_login()?;
         if let Ok(r) = &response
             && r.status() == StatusCode::UNAUTHORIZED
@@ -697,6 +719,7 @@ impl Api {
         Ok(())
     }
     pub async fn register(&self, device: &Device) -> Result<String> {
+        ensure!(self.steam_login(), "Для Garry’s Mod войдите через Steam.");
         #[derive(Deserialize)]
         struct Reply {
             device: String,
@@ -705,6 +728,10 @@ impl Api {
         Ok(r.device)
     }
     pub async fn manifest(&self, channel: &str) -> Result<Option<(Envelope, Manifest)>> {
+        ensure!(
+            self.provider == Provider::Steam,
+            "Для Garry’s Mod войдите через Steam."
+        );
         ensure!(
             matches!(channel, "development" | "testing" | "production"),
             "Неизвестный канал."
@@ -788,6 +815,7 @@ impl Api {
         Ok(())
     }
     pub async fn diagnostic(&self, code: &str) -> Result<()> {
+        ensure!(self.steam_login(), "Нет доступа к диагностике.");
         checked(
             self.post("diagnostic")
                 .json(&json!({"code":code,"version":VERSION}))
@@ -827,6 +855,7 @@ fn publisher_dpapi_reopen_without_network() -> Result<()> {
         staff: true,
         steam: "76561198000000432".into(),
         name: "Test".into(),
+        ..Default::default()
     };
     let mut first = Api::new(root, "publisher")?;
     assert!(!first.logged_in());

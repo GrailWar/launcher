@@ -70,7 +70,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop::profile,
+            desktop::login_providers,
             desktop::login,
+            desktop::cancel_login,
             desktop::exchange,
             desktop::logout,
             desktop::page,

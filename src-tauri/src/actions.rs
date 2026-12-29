@@ -245,7 +245,7 @@ impl Job {
             }
         }
         if auto
-            && (!api.logged_in()
+            && (!api.steam_login()
                 || !s.consent
                 || b.maintenance
                 || api.trust.manifest_keys.is_empty()
@@ -254,7 +254,7 @@ impl Job {
             return Ok(String::new());
         }
         self.check()?;
-        ensure!(api.logged_in(), Reason::Access);
+        ensure!(api.steam_login(), Reason::Access);
         ensure!(
             !api.trust.keys()?.is_empty(),
             "Выпуск без ключа GrailWar. Для установки нужен подписанный дистрибутив проекта."

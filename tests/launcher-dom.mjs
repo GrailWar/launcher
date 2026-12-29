@@ -30,6 +30,10 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
     problem:null,discord:'unconfigured',activity:'launcher',label:'В лаунчере',progress:null,busy:false,version:'0.2.0'}
   const prefs=new Map([['grailwar',model.settings]])
   const health={game:true,installed:true,updater:false}
+  const account={providers:['steam'],result:null}
+  const approvals=[]
+  const timeout=w.setTimeout.bind(w)
+  w.setTimeout=(fn,ms,...args)=>ms===2400?approvals.push(fn):timeout(fn,ms,...args)
   w.HTMLDialogElement.prototype.showModal=function(){this.open=true}
   w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'))}
   w.fetch=()=>{throw Error('Network access was not expected')}
@@ -41,6 +45,13 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
       switch(cmd){
         case 'plugin:event|listen':events[args.event]=callbacks[args.handler];return 1
         case 'profile':return identity
+        case 'login_providers':return account.providers
+        case 'login':return {id:'1'.repeat(32),code:'11111111',expires:Math.floor(Date.now()/1000)+300}
+        case 'exchange':
+          assert.deepEqual(Object.keys(args),['id'])
+          if(account.result)identity=account.result
+          return account.result
+        case 'cancel_login':return
         case 'overview':{
           const value=structuredClone(model)
           if(value.operation&&value.operation.project_id!==value.project_id){
@@ -90,7 +101,52 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
     return id=>d.querySelector(`[data-module="${id}"]`)
   }
   const progress=async payload=>{events.progress({payload});await tick()}
-  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health}
+  const approve=async p=>{account.result=p;assert(approvals.length);approvals.shift()();await tick()}
+  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health,account,approve}
+}
+{
+  const f=await fixture(null,seat,true,true)
+  await f.click('account')
+  assert(!f.d.querySelector('[data-action="login-microsoft"]'),'No Microsoft login until the server advertises it')
+  await f.click('back')
+  f.account.providers.push('microsoft')
+  await f.click('account')
+  assert(f.d.querySelector('[data-action="login-microsoft"]'),'Microsoft missing from configured GrailWar login')
+  await f.click('login-microsoft')
+  assert.equal(f.calls.find(x=>x.cmd==='login').args.provider,'microsoft')
+  assert.equal(f.d.querySelector('.code').textContent,'11111111')
+  const msa={provider:'microsoft',providers:['microsoft'],scope:'launcher',steam:'',name:'',staff:false,links_enabled:true,account_id:'a'.repeat(32)}
+  await f.approve(msa)
+  assert.match(f.d.querySelector('#account').textContent,/Microsoft/)
+  assert(f.button().disabled)
+  assert.equal(f.runs().length,0,'Microsoft login initiated a GMod operation')
+  assert.match(f.d.querySelector('#play-state').textContent,/Steam/)
+  await f.click('account')
+  assert(!f.d.querySelector('dialog').textContent.includes('Steam ID'))
+  assert(!f.d.querySelector('[data-action="unlink-microsoft"]'))
+  await f.click('link-steam')
+  assert.equal(f.calls.filter(x=>x.cmd==='login').at(-1).args.action,'link')
+  await f.approve({...msa,providers:['microsoft','steam']})
+  await f.click('account')
+  assert(!f.d.querySelector('[data-action="link-steam"]'))
+  await f.click('unlink-steam')
+  assert(!f.calls.some(c=>c.args.action==='unlink'))
+  await f.click('confirm-unlink-steam')
+  assert.equal(f.calls.filter(x=>x.cmd==='login').at(-1).args.action,'unlink')
+  f.d.querySelector('dialog').close()
+  await f.approve(msa)
+  assert.equal(f.calls.filter(c=>c.cmd==='exchange').length,2,'Cancelled request still polled')
+  assert(f.calls.some(c=>c.cmd==='cancel_login'))
+  assert(f.button().disabled)
+  f.finish()
+}
+{
+  const f=await fixture({...user,provider:'steam',providers:['steam'],links_enabled:true})
+  await f.click('account')
+  assert(f.d.querySelector('[data-action="link-microsoft"]'))
+  assert(!f.d.querySelector('[data-action="unlink-steam"]'))
+  assert.equal(f.calls.filter(c=>c.cmd==='login_providers').length,0)
+  f.finish()
 }
 {
   const f=await fixture(null)

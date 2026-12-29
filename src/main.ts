@@ -1,4 +1,5 @@
-import {$,esc,action,ib,icon,init,invoke,listen,toast,fail,playerMessage,html,titlebar,modal,connect,profileButton,profileView,show,hide,confirmAction,type Profile} from './ui'
+import {$,esc,action,ib,icon,init,invoke,listen,toast,fail,playerMessage,html,titlebar,modal,profileButton,show,hide,confirmAction,type Profile} from './ui'
+import {accountPanel,confirmUnlink,connect,hasSteam,otherProvider} from './accounts'
 import {inPreview,library,mountLibrary,updateLibrary} from './library'
 import {current,fallback,hasSession,installation,reasonText,supports} from './project'
 import {downloads,receive,transfer} from './downloads'
@@ -16,7 +17,7 @@ let ending:{projectId:string,operationId:string}|null=null
 let switching=false
 const recovering=()=>data.recovery==='restoring'||data.recovery==='failed'
 const locked=()=>data.blocked||switching||recovering()||navigating
-const playable=()=>{const s=selected(data);return !inPreview()&&hasSession(data)&&profile&&local?.game&&!locked()&&!data.problem&&!data.config?.maintenance&&s?.release&&canJoin(s)?s:undefined}
+const playable=()=>{const s=selected(data);return !inPreview()&&hasSession(data)&&hasSteam(profile)&&local?.game&&!locked()&&!data.problem&&!data.config?.maintenance&&s?.release&&canJoin(s)?s:undefined}
 const isPlaying=()=>typeof data.activity==='object'
 const inSession=()=>isPlaying()||data.activity==='connecting'
 const nav=`<nav class="navigation" aria-label="GrailWar">${action('home','Главная',undefined,'current')}${action('news','Новости')}${action('patchnotes','Обновления')}<button data-action="page/wiki">Вики ${icon('external',14)}</button></nav>`
@@ -45,11 +46,11 @@ function render(){
   const playing=isPlaying(),session=inSession()
   $('#launcher').classList.toggle('playing',playing)
   $('#launcher').classList.toggle('session',session)
-  html($('#server'),serverRow(data,!!profile))
+  html($('#server'),serverRow(data,hasSteam(profile)))
   const ready=playable()
   const staged=busy&&!playing&&data.mapStage==='ready'
   const stop=busy&&!staged
-  const install=profile&&!busy&&!locked()&&!inPreview()?installation(data,local,selected(data)):undefined
+  const install=hasSteam(profile)&&!busy&&!locked()&&!inPreview()?installation(data,local,selected(data)):undefined
   const primary=staged?'enter-map':stop?'cancel':install?.action||'play'
   const play=stop?(playing?'Завершить':session?'Отменить вход':data.operation?.can_cancel===false?'Завершаем…':'Отменить'):!staged&&data.menu?'Войти':install?.label||'Играть'
   const enabled=busy?(staged||data.operation?.can_cancel!==false):!pending&&(install||ready)
@@ -69,6 +70,7 @@ function render(){
       :data.blocked?'Другой проект использует игру. '+action('downloads','Подробнее',undefined,'link')
       :!initialized||switching?'Проверяем доступ…'
       :!profile?action('page/games','Расписание игр','calendar','link')
+      :!hasSteam(profile)?action('account','Для игры войдите через Steam','steam','link')
       :data.problem?`Нет связи с сайтом. ${action('reload','Повторить','refresh','link')}`
       :local?.code==='install'?esc(reasonText('install'))
       :local&&!local.game?'Проверьте Garry’s Mod в Steam. '+action('settings','Настройки',undefined,'link')
@@ -118,7 +120,7 @@ async function overview(){
   }
   if(initialized&&!inPreview()&&data.config&&!data.problem&&!locked()&&!data.busy&&!pending&&data.settings.auto_update&&!modal().open){
     const s=selected(data)
-    const key=data.settings.consent&&profile&&s?.release&&local?.game&&!local.resumable
+    const key=data.settings.consent&&profile&&hasSteam(profile)&&s?.release&&local?.game&&!local.resumable
       ?[profile.steam,s.release,data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/')
       :data.config.updater&&local?.updater&&!local.resumable&&!profile?'launcher':''
     if(key&&scheduled.get(data.project_id)!==key){
@@ -136,23 +138,16 @@ async function inspect(){
   local=result
   render()
 }
-function account(){
-  if(!profile){
-    show('Вход через Steam',`<p>Войдите на сайте GrailWar через браузер. Для подключения к серверу потребуется лицензионная версия Garry’s Mod.</p>
-    <div class="row end">${action('login','Продолжить через Steam','steam','primary')}</div>`,'compact')
-  }else{
-    show('Профиль',`${profileView(profile)}<div class="row between">${action('page/home','Сайт GrailWar','external','link')}${action('logout','Выйти','exit','lite',data.busy||data.operation||data.menu||data.blocked?'disabled':'')}</div>`,'compact')
-  }
-}
+const accountLocked=()=>!!(data.busy||data.operation||data.menu||data.blocked||switching||pending)
 async function save(settings:Settings){
   const projectId=data.project_id
   await invoke('save',{settings,projectId});await overview()
   if(projectId!==data.project_id)throw Error('Проект изменился.')
 }
-async function signedIn(p:Profile){
+async function signedIn(p:Profile,message='Вход выполнен.'){
   switching=true
   profile=p;profileButton(p);render()
-  try{await invoke('refresh');toast('Вход выполнен.')}
+  try{await invoke('refresh');toast(message)}
   finally{switching=false;await overview()}
 }
 async function run(operation:string,accepted=false){
@@ -174,6 +169,7 @@ async function run(operation:string,accepted=false){
       await connect(p=>{void signedIn(p).then(()=>projectId===data.project_id?run(operation):undefined).catch(fail)})
       return
     }
+    if(!hasSteam(profile)){await accountPanel(profile,accountLocked());return}
     if(!data.settings.consent){
       authorizedIntent=operation
       intentProject=projectId
@@ -231,7 +227,19 @@ async function handle(id:string,node:HTMLElement){
     case 'library':library();break
     case 'downloads':downloads(data);break
     case 'home':hide();await invoke('refresh');await overview();await inspect();return
-    case 'login':await connect(p=>{void signedIn(p).catch(fail)});break
+    case 'login':case 'login-microsoft':
+      if(!profile&&!accountLocked())await connect(p=>{void signedIn(p).catch(fail)},id==='login'?'steam':'microsoft')
+      break
+    case 'link-microsoft':case 'link-steam':case 'unlink-microsoft':case 'unlink-steam':
+    case 'confirm-unlink-microsoft':case 'confirm-unlink-steam':{
+      if(!profile?.links_enabled||accountLocked())return
+      const provider=otherProvider(profile)
+      const unlink=!id.startsWith('link-')
+      if(!id.endsWith('-'+provider)||!!profile.providers?.includes(provider)!==unlink)return
+      if(id.startsWith('unlink-')){confirmUnlink(profile,provider);return}
+      await connect(p=>{void signedIn(p,unlink?'Привязка удалена.':'Способ входа добавлен.').catch(fail)},provider,unlink?'unlink':'link')
+      break
+    }
     case 'logout':
       hide()
       switching=true
@@ -246,7 +254,7 @@ async function handle(id:string,node:HTMLElement){
         await invoke('refresh').catch(fail);switching=false;await overview()
       }
       break
-    case 'account':account();break
+    case 'account':await accountPanel(profile,accountLocked());break
     case 'install':await run('install');break
     case 'play':await run('play');break
     case 'load-map':{
@@ -370,7 +378,7 @@ void start().catch(fail)
 async function showModules(){
   const list=$('#module-list')
   if(list.dataset.loaded)return
-  if(!profile){list.textContent='Войдите через Steam, чтобы настроить модули.';return}
+  if(!hasSteam(profile)){list.textContent='Войдите через Steam, чтобы настроить модули.';return}
   if(!selected(data)?.release){list.textContent='Игровые ресурсы пока недоступны.';return}
   list.dataset.loaded='pending'
   try{
