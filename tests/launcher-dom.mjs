@@ -8,6 +8,10 @@ const root=new URL('../dist/',import.meta.url)
 const html=readFileSync(new URL('index.html',root),'utf8')
 const user={name:'Игрок',steam:'local',staff:false,scope:'launcher'}
 const seat={kind:'participant',title:'Тест <a> & GrailWar',event:7}
+const project=(id,name,fields={})=>({project_id:id,name,game_name:'Garry’s Mod',game_id:'gmod',adapter_id:'gmod',
+  state:'active',cover:'',revision:1,capabilities:['assignment','sessions'],...fields})
+const library=()=>[project('grailwar','GrailWar',{cover:'grailwar',capabilities:['legacy','workshop','preload']}),
+  project('enua','Enua',{cover:'enua',game_name:'Minecraft Java Edition',game_id:'minecraft-java',adapter_id:'minecraft-java',state:'preview',capabilities:[]})]
 const server=id=>({id,name:'Сервер '+id,state:'LOBBY',players:1,capacity:128,age:10,release:'production:4'})
 const moduleRow=(id,fields={})=>({id,name:id,description:'Test',size:100,compatible:true,enabled:false,
   required:false,dependencies:[],conflicts:[],status:null,...fields})
@@ -21,9 +25,11 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   const catalog=[moduleRow('base',{required:true,enabled:true}),moduleRow('extra',{dependencies:['base']})]
   const errors={}
   const first=server('A'),second={...server('B'),play}
-  const model={recovery:'idle',settings:{server:'A',auto_update,minimize:true,consent,display:'default',graphics:{modules:{}},limits:{connections:3,kib_per_sec:0},cache_mib:32,discord:true,interval_secs:0},
+  const model={project_id:'grailwar',projects:library(),operation:null,recovery:'idle',settings:{server:'A',auto_update,minimize:true,consent,display:'default',graphics:{modules:{}},limits:{connections:3,kib_per_sec:0},cache_mib:32,discord:true,interval_secs:0},
     config:{servers:[first,second],news:[],discord:{interval_secs:45},maintenance:false,updater:false},
     problem:null,discord:'unconfigured',activity:'launcher',label:'В лаунчере',progress:null,busy:false,version:'0.2.0'}
+  const prefs=new Map([['grailwar',model.settings]])
+  const health={game:true,installed:true,updater:false}
   w.HTMLDialogElement.prototype.showModal=function(){this.open=true}
   w.HTMLDialogElement.prototype.close=function(){this.open=false;this.dispatchEvent(new w.Event('close'))}
   w.fetch=()=>{throw Error('Network access was not expected')}
@@ -35,13 +41,26 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
       switch(cmd){
         case 'plugin:event|listen':events[args.event]=callbacks[args.handler];return 1
         case 'profile':return identity
-        case 'overview':return structuredClone(model)
+        case 'overview':{
+          const value=structuredClone(model)
+          if(value.operation&&value.operation.project_id!==value.project_id){
+            Object.assign(value,{busy:false,blocked:true,progress:null,activity:'launcher',mapStage:null,menu:false,connect:false})
+          }
+          return value
+        }
+        case 'select_project':
+          assert(model.projects.some(p=>p.project_id===args.projectId))
+          prefs.set(model.project_id,model.settings)
+          model.project_id=args.projectId
+          model.settings=prefs.get(args.projectId)||{...model.settings,graphics:{modules:{}},auto_update:false}
+          return
+        case 'cancel':case 'enter_map':return
         case 'modules':return catalog.map(m=>({...m,enabled:m.required||(model.settings.graphics.modules[m.id]??m.enabled)}))
         case 'diagnostics':return args.extended?{
           game:{build:'12345',branch:'public'},installed:[4,'production'],release_keys:1,package_keys:2,updater:false,
           timings:[['Загрузка',10]],joins:{normal:1000,menu:800,map:300,preparation:1200},
           vulkan:[{name:'Video <device>',api:'1.4',driver:'123',supported:true,missing:[]}]
-        }:{game:true,installed:true,updater:false}
+        }:structuredClone(health)
         case 'report':return
         case 'save':model.settings=args.settings;return
         case 'perform':return ''
@@ -70,7 +89,8 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
     await tick()
     return id=>d.querySelector(`[data-module="${id}"]`)
   }
-  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors}
+  const progress=async payload=>{events.progress({payload});await tick()}
+  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health}
 }
 {
   const f=await fixture(null)
@@ -98,17 +118,137 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
 {
   const f=await fixture(user,seat)
   f.model.busy=true
-  f.model.progress={phase:'download',done:4,total:10,bytes_per_sec:2,remaining:6,eta_secs:3}
+  const job={operation_id:'a'.repeat(64),project_id:'grailwar',sequence:1,kind:'install',can_cancel:true}
+  const first={...job,phase:'download',done:4,total:10,bytes_per_sec:2,remaining:6,eta_secs:3}
+  f.model.progress=first
+  f.model.operation={...job,progress:first}
   await f.update()
   await f.click('project-enua')
-  assert(!f.d.querySelector('#hero').hidden)
-  assert(f.d.querySelector('#preview').hidden)
+  assert(f.d.querySelector('#hero').hidden,'Navigation stays available while a project downloads')
+  assert(!f.d.querySelector('#preview').hidden)
+  assert(f.d.querySelector('#transfer').hidden)
   await f.click('downloads')
   assert.match(f.d.querySelector('dialog').textContent,/40%/)
+  await f.progress({...first,operation_id:'b'.repeat(64),sequence:2,done:7})
+  assert.match(f.d.querySelector('dialog').textContent,/40%/)
+  await f.progress({...first,sequence:2,done:6})
+  assert.match(f.d.querySelector('dialog').textContent,/60%/)
+  const cancel=f.d.querySelector('[data-action="cancel-download"]')
+  cancel.focus()
+  await f.progress({...first,sequence:3,done:7})
+  assert.equal(f.d.activeElement.dataset.action,'cancel-download','Progress must preserve keyboard focus')
+  await f.progress(first)
+  assert.match(f.d.querySelector('dialog').textContent,/70%/)
+  const count=()=>f.calls.filter(c=>c.cmd==='overview').length
+  const before=count()
+  f.model.operation={...job,sequence:5,progress:{...first,sequence:5,done:8}}
+  await f.progress({...first,sequence:5,done:10})
+  assert(count()>before,'A gap must refresh the authoritative snapshot')
+  assert.match(f.d.querySelector('dialog').textContent,/80%/)
+  await f.click('cancel-download')
+  assert.deepEqual({...f.calls.find(c=>c.cmd==='cancel').args},{projectId:'grailwar',operationId:job.operation_id})
   f.model.progress=null
+  f.model.operation=null
   f.model.busy=false
   await f.update()
+  await f.progress({...first,sequence:5,done:10})
   assert.match(f.d.querySelector('dialog').textContent,/Нет активных загрузок/)
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.model.projects.push(project('amber','Хрустальный город'))
+  await f.update()
+  await f.click('project-amber')
+  f.model.outcome={project_id:'amber',operation_id:'failed',code:'install',progress:null}
+  await f.update()
+  assert.match(f.button().textContent,/Восстановить/)
+  assert.match(f.d.querySelector('#play-state').textContent,/проверку/)
+  await f.click('repair')
+  await f.click('run/repair')
+  assert.equal(f.runs()[0].projectId,'amber')
+  await f.click('diagnostics')
+  await f.click('remove')
+  assert.match(f.d.querySelector('#modal').textContent,/Хрустальный город/)
+  assert.equal(f.runs().length,1)
+  await f.click('run/remove')
+  assert.deepEqual(f.runs().map(x=>[x.projectId,x.operation]),[['amber','repair'],['amber','remove']])
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  const op={operation_id:'a'.repeat(64),project_id:'grailwar',kind:'play',sequence:13,progress:null,can_cancel:true}
+  Object.assign(f.model,{operation:op,busy:true,activity:{playing:{started:1}},label:'На сервере GrailWar'})
+  f.model.projects.push(project('amber','Второй проект'))
+  await f.update()
+  await f.click('project-amber')
+  assert(f.button().disabled)
+  assert.doesNotMatch(f.button().textContent,/Завершить/)
+  await f.click('account')
+  assert(f.d.querySelector('[data-action="logout"]').disabled)
+  await f.click('back')
+  await f.click('downloads')
+  assert.match(f.d.querySelector('#download-details').textContent,/Игровая сессия/)
+  await f.click('project-grailwar')
+  await f.click('cancel')
+  f.model.operation={...op,operation_id:'b'.repeat(64)}
+  await f.update()
+  await f.click('end')
+  assert(!f.calls.some(c=>c.cmd==='cancel'),'Stale confirmation cannot cancel a different operation')
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.model.projects.push(project('amber','Хрустальный город <img onerror="x"> & Лето'))
+  await f.update()
+  await f.click('project-amber')
+  assert.equal(f.d.querySelector('#launcher').dataset.project,'amber')
+  assert.match(f.d.querySelector('#project-title').textContent,/Хрустальный город <img/)
+  assert(!f.d.querySelector('#project-title img'))
+  assert(!f.d.querySelector('#play-state [data-action="prelaunch"]'))
+  await f.click('play')
+  assert.equal(f.runs()[0].projectId,'amber')
+  const field=await f.modules()
+  field('extra').click();await f.click('save')
+  assert.equal(f.calls.find(c=>c.cmd==='save').args.projectId,'amber')
+  assert.equal(f.calls.find(c=>c.cmd==='modules').args.projectId,'amber')
+  await f.click('project-grailwar')
+  assert(!(await f.modules())('extra').checked)
+  await f.click('back')
+  f.model.projects.pop();await f.update()
+  assert(!f.d.querySelector('[data-action="project-amber"]'),'Revoked private card must disappear')
+  f.model.projects.push(project('future','Новая игра',{adapter_id:'future'}),project('work','Тест',{state:'maintenance'}))
+  await f.update()
+  await f.click('project-future')
+  assert.match(f.d.querySelector('#preview').textContent,/Обновите лаунчер/)
+  await f.click('project-work')
+  assert.match(f.d.querySelector('#preview').textContent,/Технические работы/)
+  await f.click('project-grailwar')
+  f.model.projects=[];f.model.project_id=''
+  await f.update()
+  assert(!f.d.querySelector('.project-icon'))
+  assert.match(f.d.querySelector('#preview').textContent,/Нет доступных проектов/)
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  Object.assign(f.health,{game:false,installed:false,problem:'Steam',code:'steam'})
+  await f.click('home')
+  assert(f.button().disabled)
+  assert.match(f.d.querySelector('#play-state').textContent,/Steam/)
+  Object.assign(f.health,{game:true,problem:null,code:null})
+  await f.click('home')
+  assert.match(f.button().textContent,/Установить/)
+  f.health.resumable=true
+  await f.click('home')
+  assert.match(f.button().textContent,/Продолжить/)
+  Object.assign(f.health,{resumable:false,installed:true,release:'production:1'})
+  await f.click('home')
+  assert.match(f.button().textContent,/Обновить/)
+  f.model.problem='Нет сети'
+  await f.update()
+  assert(f.button().disabled)
+  assert.equal(f.runs().length,0)
   f.finish()
 }
 for(const [u,grant] of [[null,null],[null,seat],[user,null],[user,{kind:'participant',event:0}],[user,{kind:'wrong',event:0}]]){

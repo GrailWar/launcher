@@ -64,6 +64,28 @@ pub struct ProjectDirectory {
     etag: String,
     account: String,
 }
+impl ProjectDirectory {
+    /// Also used while waiting for the first authenticated directory and by
+    /// older v1 servers which have no /api/v2/projects route.
+    pub fn legacy() -> Self {
+        Self {
+            projects: vec![ProjectCard {
+                project_id: crate::catalog::LEGACY_PROJECT.into(),
+                game_id: "gmod".into(),
+                adapter_id: "gmod".into(),
+                name: "GrailWar".into(),
+                game_name: "Garry’s Mod".into(),
+                state: "active".into(),
+                revision: 1,
+                cover: "grailwar".into(),
+                cover_url: None,
+                channels: vec![],
+                capabilities: vec!["legacy".into(), "workshop".into(), "preload".into()],
+            }],
+            ..Self::default()
+        }
+    }
+}
 #[derive(Deserialize)]
 struct ProjectList {
     schema: u32,
@@ -248,7 +270,7 @@ pub fn allowed_page(origin: &str, absolute: &str) -> Result<Url> {
     );
     Ok(u)
 }
-async fn limited(mut response: Response, max: usize) -> Result<Vec<u8>> {
+pub(crate) async fn limited(mut response: Response, max: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -258,6 +280,21 @@ async fn limited(mut response: Response, max: usize) -> Result<Vec<u8>> {
         body.extend_from_slice(&chunk)
     }
     Ok(body)
+}
+#[derive(Debug)]
+struct ResponseError(StatusCode, String);
+impl std::fmt::Display for ResponseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+impl std::error::Error for ResponseError {}
+pub fn http_status(error: &anyhow::Error) -> Option<u16> {
+    error.downcast_ref::<ResponseError>().map(|e| e.0.as_u16())
+}
+pub fn network_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some()
+        || http_status(error).is_some_and(|s| s == 429 || s >= 500)
 }
 pub async fn checked(response: Response, max: usize) -> Result<Vec<u8>> {
     let code = response.status();
@@ -274,10 +311,11 @@ pub async fn checked(response: Response, max: usize) -> Result<Vec<u8>> {
                 .filter(|s| s.len() < 512)
                 .map(String::from)
         });
-    bail!(
-        "{}",
-        problem.unwrap_or_else(|| format!("Сайт GrailWar вернул HTTP {}.", code.as_u16()))
+    Err(ResponseError(
+        code,
+        problem.unwrap_or_else(|| format!("Сайт GrailWar вернул HTTP {}.", code.as_u16())),
     )
+    .into())
 }
 impl Api {
     pub fn new(root: &Path, scope: &str) -> Result<Self> {
@@ -387,6 +425,9 @@ impl Api {
             r = r.header(reqwest::header::IF_NONE_MATCH, &previous.etag);
         }
         let response = r.send().await?;
+        if self.scope == "launcher" && response.status() == StatusCode::NOT_FOUND {
+            return Ok(ProjectDirectory::legacy());
+        }
         if conditional && response.status() == StatusCode::NOT_MODIFIED {
             return Ok(previous.clone());
         }

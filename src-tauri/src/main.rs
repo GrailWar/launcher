@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod actions;
 mod desktop;
+mod library;
 mod model;
 mod updater;
+mod work;
 
 use desktop::Account;
 use model::Hub;
@@ -23,7 +25,7 @@ fn main() {
             let root = gw_session::data_dir()?;
             app.manage(uninstall::app_guard(&root)?);
             let account = Account::new(&root, "launcher")?;
-            let (hub, view, status) = Hub::create(root)?;
+            let (hub, view, status) = Hub::create(root, account.api.try_read()?.account_key())?;
             if gw_platform::adapter::needs_recovery(&hub.root) {
                 *hub.recovery.lock() = model::Recovery::Restoring;
                 actions::watch_game(
@@ -44,7 +46,7 @@ fn main() {
                 let Some(hub) = window.try_state::<Arc<Hub>>() else {
                     return;
                 };
-                if hub.cancel.lock().is_some()
+                if hub.work.lock().active()
                     || hub.watching.load(std::sync::atomic::Ordering::Acquire)
                 {
                     // A running app is the single Discord and admission owner.
@@ -73,6 +75,8 @@ fn main() {
             desktop::logout,
             desktop::page,
             model::overview,
+            model::select_project,
+            model::project_cover,
             model::refresh,
             model::save,
             model::modules,

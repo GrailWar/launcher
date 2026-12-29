@@ -8,7 +8,17 @@ export type Profile={steam:string,name:string,staff:boolean,scope:string}
 type Pair={id:string,code:string,expires:number}
 export const $=<T extends HTMLElement=HTMLElement>(selector:string,root:ParentNode=document)=>root.querySelector<T>(selector)!
 export const esc=(text:unknown)=>String(text??'').replace(/[<>"'&]/g,c=>({'<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','&':'&amp;'}[c]!))
-export function html(node:HTMLElement,text:string){if(node.innerHTML!==text) node.innerHTML=text}
+export function html(node:HTMLElement,text:string){
+  if(node.innerHTML===text)return
+  const active=document.activeElement
+  const previous=active instanceof HTMLButtonElement&&node.contains(active)?active.dataset:null
+  node.innerHTML=text
+  if(previous?.action){
+    const same=[...node.querySelectorAll<HTMLButtonElement>('button[data-action]:not(:disabled)')].find(
+      button=>['action','operation','owner','server','tab'].every(key=>previous[key]===button.dataset[key]))
+    same?.focus({preventScroll:true})
+  }
+}
 export function size(bytes:number) {
   let i=0
   while(bytes>=1024&&i<4){i++;bytes/=1024}

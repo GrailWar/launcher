@@ -1,36 +1,28 @@
-import {$,esc,action,ib,icon,init,invoke,listen,toast,fail,playerMessage,html,titlebar,modal,connect,profileButton,profileView,show,hide,confirmAction,size,duration,type Profile} from './ui'
-import {downloads,inPreview,library,mountLibrary,selectProject} from './library'
-import {canJoin,selected,phases,serverRow,serverList,feed,preferences,setTab,readSettings,consentText,diagnostics,report,discord,moduleList,type ModuleInfo,type Health,type Overview,type Info,type Progress,type Settings} from './views'
+import {$,esc,action,ib,icon,init,invoke,listen,toast,fail,playerMessage,html,titlebar,modal,connect,profileButton,profileView,show,hide,confirmAction,type Profile} from './ui'
+import {inPreview,library,mountLibrary,updateLibrary} from './library'
+import {current,fallback,hasSession,installation,reasonText,supports} from './project'
+import {downloads,receive,transfer} from './downloads'
+import {canJoin,selected,serverRow,serverList,feed,preferences,setTab,readSettings,consentText,diagnostics,report,discord,moduleList,type ModuleInfo,type Health,type Overview,type Info,type Progress,type Settings} from './views'
 import './launcher.css'
 
 let data:Overview
 let local:Health|undefined
 let profile:Profile|null=null
-let pending=false,scheduled='',initialized=false,authorizedIntent=''
-let intentTarget:{server:string,event:number}|null=null
+let pending=false,initialized=false,authorizedIntent='',intentProject=''
+let intentTarget:{server:string,event:number,project:string}|null=null
+const scheduled=new Map<string,string>()
+let snapshot=0,probe=0,navigating=false
+let ending:{projectId:string,operationId:string}|null=null
 let switching=false
 const recovering=()=>data.recovery==='restoring'||data.recovery==='failed'
-const playable=()=>{const s=selected(data);return !inPreview()&&profile&&!switching&&!recovering()&&!data.problem&&!data.config?.maintenance&&s?.release&&canJoin(s)?s:undefined}
+const locked=()=>data.blocked||switching||recovering()||navigating
+const playable=()=>{const s=selected(data);return !inPreview()&&hasSession(data)&&profile&&local?.game&&!locked()&&!data.problem&&!data.config?.maintenance&&s?.release&&canJoin(s)?s:undefined}
 const isPlaying=()=>typeof data.activity==='object'
 const inSession=()=>isPlaying()||data.activity==='connecting'
 const nav=`<nav class="navigation" aria-label="GrailWar">${action('home','Главная',undefined,'current')}${action('news','Новости')}${action('patchnotes','Обновления')}<button data-action="page/wiki">Вики ${icon('external',14)}</button></nav>`
 $('#header').innerHTML=titlebar(nav)
 mountLibrary()
 
-function transfer(p:Progress|null){
-  const node=$('#transfer')
-  node.hidden=!p
-  if(!p)return
-  const files=p.phase==='download'||p.phase==='launcher'
-  const percent=p.total?Math.min(100,Math.floor(p.done/p.total*100)):0
-  const details=files?[
-    p.bytes_per_sec?size(p.bytes_per_sec)+'/с':'',
-    p.total?'Осталось '+size(p.remaining):'',
-    p.eta_secs?'≈ '+duration(p.eta_secs):''
-  ].filter(Boolean).join(' · '):''
-  html(node,`<div class="row between"><b>${esc(phases[p.phase]||'Подготовка')}</b><span>${esc(details)}</span><b>${p.total?percent+'%':''}</b></div>
-    <div class="meter ${p.total?'':'unknown'}"><i style="width:${percent}%"></i></div>`)
-}
 function footer(){
   const {progress,version,busy}=data
   const installed=local?.installed
@@ -40,9 +32,7 @@ function footer(){
   html($('#client'),`<span class="inspection">${icon(issue?'warning':installed?'shield':'monitor',23)}</span><span><b>${headline}</b><small>${detail}</small></span>${icon('right',16)}`)
   $('#client').hidden=!!progress||inPreview()
   $('#return-game').hidden=!!progress||!inPreview()
-  transfer(progress)
-  $('#rail').classList.toggle('transferring',!!progress)
-  if(modal().open&&modal().className==='downloads')downloads(data)
+  transfer(data)
   const status=data.discord
   const label=discord[status]||'Нет данных'
   html($('#discord'),`<button data-action="discord" title="Discord · ${esc(label)}" aria-label="Discord · ${esc(label)}" class="discord-status ${status}">
@@ -50,6 +40,7 @@ function footer(){
   $('#launcher').classList.toggle('busy',busy)
 }
 function render(){
+  updateLibrary(data)
   const busy=data.busy
   const playing=isPlaying(),session=inSession()
   $('#launcher').classList.toggle('playing',playing)
@@ -58,11 +49,14 @@ function render(){
   const ready=playable()
   const staged=busy&&!playing&&data.mapStage==='ready'
   const stop=busy&&!staged
-  const play=stop?(playing?'Завершить':session?'Отменить вход':'Отменить'):!staged&&data.menu?'Войти':'Играть'
+  const install=profile&&!busy&&!locked()&&!inPreview()?installation(data,local,selected(data)):undefined
+  const primary=staged?'enter-map':stop?'cancel':install?.action||'play'
+  const play=stop?(playing?'Завершить':session?'Отменить вход':data.operation?.can_cancel===false?'Завершаем…':'Отменить'):!staged&&data.menu?'Войти':install?.label||'Играть'
+  const enabled=busy?(staged||data.operation?.can_cancel!==false):!pending&&(install||ready)
   const guest=initialized&&!busy&&!profile&&!switching&&!recovering()
   html($('#actions'),`${guest?action('login','Войти через Steam','steam','launch sign-in'):''}
-    <button id="play" ${guest?'hidden':''} ${busy||ready?'':'disabled aria-describedby="play-state"'} data-action="${staged?'enter-map':stop?'cancel':'play'}" class="launch ${stop?'secondary':''}">
-    ${icon(stop?'stop':'play',stop?16:21)}${play}</button>
+    <button id="play" ${guest?'hidden':''} ${enabled?'':'disabled aria-describedby="play-state"'} data-action="${primary}" class="launch ${stop?'secondary':''}${install?' setup':''}">
+    ${icon(stop?'stop':install?'download':'play',stop?16:21)}${play}</button>
     ${ib('diagnostics','Проверка и восстановление','wrench',22,'service')}`)
   const hint=$('#play-state')
   hint.hidden=busy&&!session
@@ -72,50 +66,88 @@ function render(){
       :session?(playing?esc(data.label):data.mapStage==='loading'?'Загружаем карту в GMod':data.mapStage==='entering'?'Подтверждаем вход':esc(data.label))+(data.connect&&!playing&&data.mapStage!=='entering'?action('join-help','Нет подключения?',undefined,'link'):'')
       :data.recovery==='failed'?'Не удалось вернуть файлы Steam. '+action('restore','Повторить',undefined,'link')
       :data.recovery==='restoring'?'Восстанавливаем файлы Steam…'
+      :data.blocked?'Другой проект использует игру. '+action('downloads','Подробнее',undefined,'link')
       :!initialized||switching?'Проверяем доступ…'
       :!profile?action('page/games','Расписание игр','calendar','link')
-      :data.problem||!s?action('reload','Проверить доступ','refresh','link')
+      :data.problem?`Нет связи с сайтом. ${action('reload','Повторить','refresh','link')}`
+      :local?.code==='install'?esc(reasonText('install'))
+      :local&&!local.game?'Проверьте Garry’s Mod в Steam. '+action('settings','Настройки',undefined,'link')
+      :!s?action('reload','Проверить доступ','refresh','link')
       :data.config?.maintenance||s.state==='MAINTENANCE'?'На сервере технические работы'
+      :data.outcome?.code==='update'?action('upgrade','Проверить обновления лаунчера','refresh','link')
+      :data.outcome?.code==='storage'?`${esc(reasonText('storage'))} ${action('clean','Очистить кеш',undefined,'link')}`
+      :data.outcome?.code==='access'?`${esc(reasonText('access'))} ${action('account','Профиль',undefined,'link')}`
+      :data.outcome?.code==='selection'||data.outcome?.code==='network'?`${esc(reasonText(data.outcome.code))} ${action('reload','Проверить','refresh','link')}`
+      :install?esc(reasonText(data.outcome?.code)||(local?.resumable?'Сохранённые файлы будут проверены.':'После установки можно будет подключиться к игре.'))
       :s.state==='OFFLINE'?'Сервер не в сети'
       :canJoin(s)&&!s.release?'Игровые ресурсы пока недоступны. '+action('reload','Проверить','refresh','link')
-      :ready?action('load-map','Загрузить карту','play','link')+(data.menu?'<span>Из меню GMod</span>':action('prelaunch','Только меню',undefined,'link'))
+      :!hasSession(data)?'Вход на сервер пока недоступен.'
+      :ready?supports(data,'preload')?action('load-map','Загрузить карту','play','link')+(data.menu?'<span>Из меню GMod</span>':action('prelaunch','Только меню',undefined,'link')):'Игра доступна для входа'
       :`<span>Нет подтверждённой игры</span>${action('page/games','Расписание','external','link')}`)
   }
   footer()
 }
 async function overview(){
-  data=await invoke<Overview>('overview')
+  const n=++snapshot
+  const next=await invoke<Overview>('overview')
+  if(n!==snapshot)return
+  next.projects??=fallback
+  next.project_id??='grailwar'
+  const changed=next.project_id!==data?.project_id
+  const wasPreview=inPreview()
+  if(changed){
+    local=undefined
+    intentTarget=null
+    intentProject=''
+    authorizedIntent=''
+  }
+  // A slow IPC reply can race a progress event emitted by the same job.
+  const active=data?.operation
+  if(active&&active.operation_id===next.operation?.operation_id&&active.sequence>next.operation.sequence){
+    next.operation={...next.operation,sequence:active.sequence,progress:active.progress}
+    next.progress=active.project_id===next.project_id?active.progress:null
+  }
+  data=next
   render()
+  if((changed||wasPreview)&&!inPreview())await inspect()
+  if(n!==snapshot)return
   if(modal().open){
     const type=modal().className
     if(type==='servers')serverList(data)
     if(type==='news'||type==='patchnotes')feed(data,type)
   }
-  if(initialized&&!inPreview()&&data.config&&!data.problem&&!recovering()&&!switching&&!data.busy&&!pending&&data.settings.auto_update&&!modal().open){
+  if(initialized&&!inPreview()&&data.config&&!data.problem&&!locked()&&!data.busy&&!pending&&data.settings.auto_update&&!modal().open){
     const s=selected(data)
-    const key=data.settings.consent&&profile&&s?.release
+    const key=data.settings.consent&&profile&&s?.release&&local?.game&&!local.resumable
       ?[profile.steam,s.release,data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/')
-      :data.config.updater&&local?.updater?'launcher':''
-    if(key&&scheduled!==key){
-      scheduled=key
+      :data.config.updater&&local?.updater&&!local.resumable&&!profile?'launcher':''
+    if(key&&scheduled.get(data.project_id)!==key){
+      scheduled.set(data.project_id,key)
       await run('auto')
     }
   }
 }
 async function inspect(){
-  local=await invoke<Health>('diagnostics',{extended:false})
-  if(data)footer()
+  const n=++probe
+  if(!data||inPreview())return
+  const projectId=data.project_id
+  const result=await invoke<Health>('diagnostics',{extended:false,projectId})
+  if(n!==probe||projectId!==data.project_id||inPreview())return
+  local=result
+  render()
 }
 function account(){
   if(!profile){
     show('Вход через Steam',`<p>Войдите на сайте GrailWar через браузер. Для подключения к серверу потребуется лицензионная версия Garry’s Mod.</p>
     <div class="row end">${action('login','Продолжить через Steam','steam','primary')}</div>`,'compact')
   }else{
-    show('Профиль',`${profileView(profile)}<div class="row between">${action('page/home','Сайт GrailWar','external','link')}${action('logout','Выйти','exit','lite',data.busy?'disabled':'')}</div>`,'compact')
+    show('Профиль',`${profileView(profile)}<div class="row between">${action('page/home','Сайт GrailWar','external','link')}${action('logout','Выйти','exit','lite',data.busy||data.operation||data.menu||data.blocked?'disabled':'')}</div>`,'compact')
   }
 }
 async function save(settings:Settings){
-  await invoke('save',{settings});await overview()
+  const projectId=data.project_id
+  await invoke('save',{settings,projectId});await overview()
+  if(projectId!==data.project_id)throw Error('Проект изменился.')
 }
 async function signedIn(p:Profile){
   switching=true
@@ -124,44 +156,54 @@ async function signedIn(p:Profile){
   finally{switching=false;await overview()}
 }
 async function run(operation:string,accepted=false){
-  if(inPreview()&&['play','load_map','prelaunch','auto'].includes(operation))return
-  if(data.busy||pending){throw new Error('Дождитесь окончания операции.')}
+  if(inPreview()&&operation!=='upgrade')return
+  if(!supports(data,'preload')&&['load_map','prelaunch'].includes(operation))return
+  if(data.busy||data.blocked||pending||navigating){throw new Error('Дождитесь окончания операции.')}
+  const projectId=data.project_id
+  if(accepted&&intentProject!==projectId)return
   const joining=operation==='play'||operation==='load_map'
   if(joining){
     const s=playable()
     if(!s||!s.play)throw new Error('Проверьте запись на игру и назначенный сервер.')
-    if(!accepted&&operation==='play')intentTarget={server:s.id,event:s.play.event}
-    if(intentTarget?.server!==s.id||intentTarget.event!==s.play.event)throw new Error('Назначение изменилось. Нажмите «Играть» ещё раз.')
+    if(!accepted&&operation==='play')intentTarget={server:s.id,event:s.play.event,project:projectId}
+    if(intentTarget?.project!==projectId||intentTarget.server!==s.id||intentTarget.event!==s.play.event)throw new Error('Назначение изменилось. Нажмите «Играть» ещё раз.')
   }
   if(joining||['prelaunch','repair','install'].includes(operation)){
     if(!profile){
       authorizedIntent=operation
-      await connect(p=>{void signedIn(p).then(()=>run(operation)).catch(fail)})
+      await connect(p=>{void signedIn(p).then(()=>projectId===data.project_id?run(operation):undefined).catch(fail)})
       return
     }
     if(!data.settings.consent){
       authorizedIntent=operation
+      intentProject=projectId
       show('Допуск к игре',`${consentText()}<div class="row end">${action('back','Отмена',undefined,'lite')}${action('accept','Разрешить и продолжить',undefined,'primary')}</div>`,'compact')
       return
     }
   }
   pending=true
+  render()
   if(operation!=='auto')hide()
   try{
-    const msg=await invoke<string>('perform',{operation,target:joining?intentTarget:null})
+    const target=joining&&intentTarget?{server:intentTarget.server,event:intentTarget.event}:null
+    const msg=await invoke<string>('perform',{operation,projectId,target})
+    if(projectId!==data.project_id)return
     if(msg)toast(msg)
     const s=selected(data)
-    if(profile&&s&&(joining||['prelaunch','repair','install'].includes(operation)))scheduled=[profile.steam,s.release||'',data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/')
+    if(profile&&s&&(joining||['prelaunch','repair','install'].includes(operation)))scheduled.set(projectId,[profile.steam,s.release||'',data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/'))
   }catch(e){
-    if(operation!=='auto'||profile)fail(e)
+    if(projectId===data.project_id&&(operation!=='auto'||profile)){
+      const message=reasonText((e as {code?:string})?.code)
+      if(message)toast(message,true);else fail(e)
+    }
   }finally{
     pending=false
-    await inspect()
+    if(projectId===data.project_id)await inspect()
     await overview()
   }
 }
 const maintenance:Record<string,string[]> = {
-  clean:['Очистить кеш','Будут удалены устаревшие загрузки и недокачанные файлы вне активных модулей.','Очистить'],
+  clean:['Очистить кеш','Удалим файлы, которые больше не нужны ни одному проекту. Незавершённые загрузки сохранятся.','Очистить'],
   restore:["Восстановить игру","Вернуть штатные файлы игры.","Восстановить"],
   steam:["Проверка игры","Steam проверит файлы Garry’s Mod.","Открыть Steam"],
   repair:['Восстановление клиента','Все пакеты и установленные ресурсы будут прочитаны и проверены. Отсутствующие и повреждённые файлы загрузятся заново.','Начать'],
@@ -169,6 +211,16 @@ const maintenance:Record<string,string[]> = {
 }
 async function handle(id:string,node:HTMLElement){
   if(!data&&id!=='home')return
+  if(id.startsWith('project-')){
+    const projectId=id.slice(8)
+    if(navigating||switching||!data.projects.some(p=>p.project_id===projectId))return
+    hide()
+    if(projectId===data.project_id)return
+    navigating=true
+    try{await invoke('select_project',{projectId})}
+    finally{navigating=false;await overview()}
+    return
+  }
   if(maintenance[id]){
     const [title,copy,button]=maintenance[id]
     confirmAction(title,copy,button,'run/'+id)
@@ -178,50 +230,76 @@ async function handle(id:string,node:HTMLElement){
   switch(id){
     case 'library':library();break
     case 'downloads':downloads(data);break
-    case 'project-grailwar':selectProject('grailwar');render();break
-    case 'project-enua':
-      if(data.busy||pending||recovering()||data.menu||switching){
-        toast('Сначала завершите операцию и закройте Garry’s Mod.')
-        break
-      }
-      selectProject('enua');render();break
-    case 'home':hide();await invoke('refresh');return
+    case 'home':hide();await invoke('refresh');await overview();await inspect();return
     case 'login':await connect(p=>{void signedIn(p).catch(fail)});break
     case 'logout':
       hide()
-      try{await invoke('logout')}finally{
-        profile=null;profileButton(null);scheduled='';intentTarget=null;render()
-        await invoke('refresh').catch(fail);await overview()
+      switching=true
+      try{
+        await invoke('logout')
+        profile=null
+      }catch(e){
+        profile=await invoke<Profile|null>('profile').catch(()=>null)
+        fail(e)
+      }finally{
+        profileButton(profile);scheduled.clear();intentTarget=null
+        await invoke('refresh').catch(fail);switching=false;await overview()
       }
       break
     case 'account':account();break
+    case 'install':await run('install');break
     case 'play':await run('play');break
     case 'load-map':{
       const s=playable()
       if(!s?.play)return
-      intentTarget={server:s.id,event:s.play.event}
+      intentTarget={server:s.id,event:s.play.event,project:data.project_id}
       confirmAction('Загрузить карту заранее','GMod подключится к выбранному серверу и загрузит карту. Вы займёте место. После загрузки нажмите «Играть» в игре или лаунчере в течение двух минут. Для этого запуска Workshop отключён.','Загрузить карту','run/load_map')
       break
     }
-    case 'enter-map':await invoke('enter_map');await overview();break
+    case 'enter-map':
+      if(data.operation?.project_id===data.project_id)await invoke('enter_map',{projectId:data.project_id,operationId:data.operation.operation_id})
+      await overview();break
     case 'prelaunch':
       confirmAction('Быстрый вход','Steam откроет GMod без загрузки подписок Workshop. Дождитесь главного меню и вернитесь в лаунчер. Подключение начнётся только по кнопке «Войти».','Запустить','run/prelaunch')
       break
     case 'join-help':
       if(data.connect&&data.activity==='connecting')show('Вход из меню',`<p>Подтвердите подключение в Steam. Если игра осталась в меню, закройте её и повторите вход.</p><p>Если допуск истёк, отмените вход и повторите попытку через лаунчер.</p>${action('back','Закрыть',undefined,'lite')}`,'compact')
       break
-    case 'accept':await save({...data.settings,consent:true});hide();await run(authorizedIntent,true);break
-    case 'cancel':
-      if(inSession())confirmAction('Завершить сессию','Допуск на сервер будет отозван. Garry’s Mod останется открыт.','Завершить','end','danger')
-      else await invoke('cancel')
+    case 'accept':
+      if(intentProject!==data.project_id)return
+      await save({...data.settings,consent:true});hide();await run(authorizedIntent,true);break
+    case 'cancel-download':
+      if(node.dataset.owner===data.operation?.project_id&&node.dataset.operation===data.operation?.operation_id)
+        await invoke('cancel',{projectId:node.dataset.owner,operationId:node.dataset.operation})
       break
-    case 'end':hide();await invoke('cancel');break
+    case 'end-remote':case 'cancel':{
+      if(!data.operation?.can_cancel)return
+      if(id==='end-remote'?(node.dataset.owner!==data.operation.project_id||node.dataset.operation!==data.operation.operation_id||data.operation.progress):data.operation.project_id!==data.project_id)return
+      const token={projectId:data.operation.project_id,operationId:data.operation.operation_id}
+      if(id==='end-remote'||inSession()){
+        ending=token
+        confirmAction('Завершить сессию','Допуск на сервер будет отозван. Garry’s Mod останется открыт.','Завершить','end','danger')
+      }else await invoke('cancel',token)
+      break
+    }
+    case 'end':{
+      hide()
+      const token=ending
+      ending=null
+      if(token&&token.projectId===data.operation?.project_id&&token.operationId===data.operation.operation_id&&data.operation.can_cancel)
+        await invoke('cancel',token)
+      break
+    }
+    case 'remove':
+      confirmAction('Удалить файлы проекта',`Удалим установку «${current(data)?.name}» и отключим её автообновление. Настройки модулей, общий кеш и другие проекты сохранятся.`,'Удалить','run/remove','danger')
+      break
     case 'servers':serverList(data);break
     case 'select':await save({...data.settings,server:node.dataset.server!});hide();break
     case 'news':case 'patchnotes':feed(data,id);break
     case 'reload':
+      if(modal().className==='library')hide()
       node.setAttribute('disabled','')
-      try{await invoke('refresh')}finally{node.removeAttribute('disabled');await overview()}
+      try{await invoke('refresh')}finally{node.removeAttribute('disabled');await overview();await inspect()}
       break
     case 'discord':preferences(data,'discord',profile?.staff,inPreview());break
     case 'settings':preferences(data,inPreview()?'download':'general',profile?.staff,inPreview());break
@@ -243,17 +321,18 @@ async function handle(id:string,node:HTMLElement){
       break
     }
     case 'reset-steam':case 'choose':
-      await invoke('choose_steam',{reset:id==='reset-steam'});await inspect();toast('Путь к игре проверен.');break
+      await invoke('choose_steam',{reset:id==='reset-steam',projectId:data.project_id});await inspect();toast('Путь к игре проверен.');break
     case 'diagnostics':{
       if(!profile?.staff){
         const options=['restore','repair','clean','steam','upgrade']
-        const labels=['Вернуть файлы Steam','Восстановить файлы GrailWar','Очистить кеш','Проверить в Steam','Обновить лаунчер']
-        show('Восстановление','<p>Закройте игру перед проверкой файлов.</p><div class="tools">'+options.map((op,i)=>action(op,labels[i],undefined,'lite',data.busy||data.recovery==='restoring'?'disabled':'')).join('')+'</div>','compact')
+        const labels=['Вернуть файлы Steam','Восстановить файлы проекта','Очистить кеш','Проверить в Steam','Обновить лаунчер']
+        if(local?.installed||local?.resumable){options.push('remove');labels.push('Удалить файлы проекта')}
+        show('Восстановление','<p>Закройте игру перед проверкой файлов.</p><div class="tools">'+options.map((op,i)=>action(op,labels[i],undefined,'lite',data.busy||data.blocked||data.recovery==='restoring'||op==='remove'&&(data.menu||recovering())?'disabled':'')).join('')+'</div>','compact')
         break
       }
       show('Диагностика','<p>Проверяем Steam, пакеты и видеодрайвер…</p>','pending')
       try{
-        const d=await invoke<Info>('diagnostics',{extended:true})
+        const d=await invoke<Info>('diagnostics',{extended:true,projectId:data.project_id})
         if(profile?.staff&&modal().open&&modal().className==='pending')diagnostics(data,d)
       }catch(e){
         if(modal().className==='pending')hide()
@@ -268,17 +347,21 @@ async function handle(id:string,node:HTMLElement){
       hide();toast('Код ошибки передан на сайт.');break
   }
 }
-init(handle,()=>{if(data?.busy)toast('Лаунчер свёрнут до завершения операции.');return true})
+init(handle,()=>{if(data?.operation)toast('Лаунчер свёрнут до завершения операции.');return true})
 const pause=()=>document.body.classList.toggle('sleep',document.hidden||!document.hasFocus())
 document.addEventListener('visibilitychange',pause);window.addEventListener('blur',pause);window.addEventListener('focus',pause)
 async function start(){
   await listen<string>('release-notes',({payload})=>toast(payload))
   await listen('change',()=>void overview().catch(fail))
-  await listen<Progress>('progress',({payload})=>{if(data){data.progress=payload;footer()}})
+  await listen<Progress>('progress',({payload})=>{
+    if(!data)return
+    const result=receive(data,payload)
+    if(result==='refresh')void overview().catch(fail)
+    if(result==='render')footer()
+  })
   const user=invoke<Profile|null>('profile').then(p=>{profile=p;profileButton(profile)}).catch(e=>{profileButton(null);fail(e)})
-  const machine=inspect()
   await overview()
-  await Promise.all([user,machine])
+  await user
   initialized=true
   await overview()
 }
@@ -291,9 +374,9 @@ async function showModules(){
   if(!selected(data)?.release){list.textContent='Игровые ресурсы пока недоступны.';return}
   list.dataset.loaded='pending'
   try{
-    const rows=await invoke<ModuleInfo[]>('modules')
+    const rows=await invoke<ModuleInfo[]>('modules',{projectId:data.project_id})
     if(!list.isConnected)return
-    moduleList(list,rows,data.busy||data.menu||recovering())
+    moduleList(list,rows,data.busy||!!data.blocked||data.menu||recovering())
     list.dataset.loaded='1'
   }catch{
     delete list.dataset.loaded

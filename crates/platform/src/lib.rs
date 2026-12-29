@@ -2,6 +2,7 @@
 mod activation;
 pub mod adapter;
 pub mod api;
+pub mod artwork;
 pub mod catalog;
 pub mod download;
 pub mod engine;

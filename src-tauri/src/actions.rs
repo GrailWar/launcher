@@ -1,24 +1,28 @@
 use crate::{
     desktop::{Account, Reply, error},
     model::{Hub, Recovery, Settings},
+    work::{Failure, Reason},
 };
 use anyhow::{Context, Result, bail, ensure};
 use gw_platform::{
-    adapter::{self, ProjectContext},
+    adapter,
     api::{Api, Bootstrap},
+    catalog::LEGACY_PROJECT,
     download::progress,
     identity::Device,
     install,
+    operations::Operation as Handle,
+    projects,
 };
 use gw_presence::State as Activity;
 use parking_lot::Mutex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Instant};
 use tauri::{AppHandle, Manager, State};
 
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Play,
@@ -29,6 +33,7 @@ pub enum Operation {
     Restore,
     Steam,
     Clean,
+    Remove,
     Auto,
     Upgrade,
 }
@@ -36,23 +41,69 @@ pub enum Operation {
 struct Job {
     app: AppHandle,
     hub: Arc<Hub>,
+    handle: Handle,
     cancel: CancellationToken,
 }
 impl Job {
-    fn begin(app: AppHandle, hub: Arc<Hub>, op: Operation) -> Result<Self> {
-        let cancel = CancellationToken::new();
-        {
-            let mut active = hub.cancel.lock();
-            ensure!(active.is_none(), "Дождитесь окончания операции.");
+    fn begin(app: AppHandle, hub: Arc<Hub>, id: &str, op: Operation) -> Result<(Self, Settings)> {
+        let (handle, settings) = {
+            let mut l = hub.library.lock();
+            let card = l.require_selected(id).context(Reason::Selection)?;
+            if !matches!(
+                op,
+                Operation::Upgrade
+                    | Operation::Restore
+                    | Operation::Steam
+                    | Operation::Clean
+                    | Operation::Remove
+            ) {
+                let context = l.context(id).context(Reason::Unsupported)?;
+                ensure!(
+                    !matches!(
+                        op,
+                        Operation::Play | Operation::LoadMap | Operation::Prelaunch
+                    ) || id == LEGACY_PROJECT
+                        || card.capabilities.iter().any(|c| c == "sessions"),
+                    Reason::Access
+                );
+                ensure!(
+                    !matches!(op, Operation::Prelaunch | Operation::LoadMap) || context.preload,
+                    Reason::Unsupported
+                );
+            } else if !matches!(op, Operation::Upgrade | Operation::Clean) {
+                ensure!(
+                    card.adapter_id == "gmod" && card.game_id == "gmod",
+                    Reason::Unsupported
+                );
+            }
+            let mut work = hub.work.lock();
+            ensure!(!work.active(), Reason::Busy);
             match *hub.recovery.lock() {
-                Recovery::Restoring => bail!("Дождитесь восстановления файлов игры."),
+                Recovery::Restoring => bail!(Reason::Busy),
                 Recovery::Failed if !matches!(op, Operation::Restore | Operation::Steam) => {
-                    bail!("Сначала восстановите штатные файлы игры.")
+                    bail!(Reason::Recovery)
                 }
                 _ => {}
             }
-            *active = Some(cancel.clone());
-        }
+            if let Some(game) = hub.running.lock().as_ref() {
+                ensure!(
+                    matches!(op, Operation::Restore | Operation::Steam)
+                        || game.project() == id
+                            && matches!(op, Operation::Play | Operation::LoadMap)
+                            && hub.open_menu().is_some_and(|m| m.project() == id),
+                    Reason::Busy
+                );
+            }
+            if op == Operation::Remove {
+                ensure!(
+                    !adapter::game_running()? && !adapter::needs_recovery(&hub.root),
+                    Reason::Busy
+                );
+                l.disable_auto_install(&hub.root, id)?;
+            }
+            (work.begin(id, op)?, l.prefs(id))
+        };
+        let cancel = handle.token();
         let phase = if matches!(
             op,
             Operation::Repair | Operation::Restore | Operation::Steam
@@ -61,9 +112,17 @@ impl Job {
         } else {
             "prepare"
         };
-        hub.update(&app, progress(phase, 0, 0));
+        hub.update(&app, &handle, progress(phase, 0, 0));
         hub.publish(&app);
-        Ok(Self { app, hub, cancel })
+        Ok((
+            Self {
+                app,
+                hub,
+                handle,
+                cancel,
+            },
+            settings,
+        ))
     }
     fn check(&self) -> Result<()> {
         ensure!(!self.cancel.is_cancelled(), "Операция отменена.");
@@ -107,22 +166,29 @@ impl Job {
             r=update.download(|chunk,total|{
                 got+=chunk as u64;
                 if last.elapsed().as_millis()>150||Some(got)==total{
-                    last=Instant::now();self.hub.update(&self.app,progress("launcher",got,total.unwrap_or(0)));
+                    last=Instant::now();self.hub.update(&self.app,&self.handle,progress("launcher",got,total.unwrap_or(0)));
                 }
             },||{})=>r.context("Ошибка скачивания или подписи обновления.")?
         };
         // Steam can launch independently while the installer downloads.
+        self.hub
+            .update(&self.app, &self.handle, progress("commit", 0, 0));
         self.ready_to_upgrade()?;
         crate::updater::install(update, bytes).context("Установка новой версии не удалась.")?;
         Ok(true)
     }
     async fn maintenance(&self, op: Operation) -> Result<String> {
         let h = self.hub.clone();
+        let project = self.handle.project().to_owned();
         let result = tauri::async_runtime::spawn_blocking(move || -> Result<String> {
             match op {
                 Operation::Clean => {
                     let bytes = install::clean(&h.root, &gw_session::Trust::load()?)?;
                     Ok(format!("Освобождено {:.1} МиБ.", bytes as f64 / 1048576.0))
+                }
+                Operation::Remove => {
+                    projects::remove(&h.root, &project, &gw_session::Trust::load()?)?;
+                    Ok("Файлы проекта удалены. Автообновление отключено.".into())
                 }
                 Operation::Restore | Operation::Steam => {
                     h.restore_game(&gw_session::Trust::load()?)?;
@@ -150,18 +216,25 @@ impl Job {
         let h = &self.hub;
         let initiated = Instant::now();
         let joining = matches!(op, Operation::Play | Operation::LoadMap);
-        if matches!(op, Operation::Clean | Operation::Restore | Operation::Steam) {
+        let project_id = self.handle.project();
+        if matches!(
+            op,
+            Operation::Clean | Operation::Restore | Operation::Steam | Operation::Remove
+        ) {
             return self.maintenance(op).await;
         }
         let auto = op == Operation::Auto;
         if auto && (!s.auto_update || adapter::game_running()?) {
             return Ok(String::new());
         }
-        let b = h.fetch(&self.app, &api, true).await?;
+        let b = tokio::select! {
+            _=self.cancel.cancelled()=>bail!(Reason::Cancelled),
+            value=h.fetch(&self.app, &api,project_id, true)=>value.context(Reason::Network)?
+        };
         if op == Operation::Upgrade
             || auto && !api.trust.updater_key.is_empty() && !b.updater.is_empty()
         {
-            let upgraded = self.upgrade(&api, &b).await?;
+            let upgraded = self.upgrade(&api, &b).await.context(Reason::Update)?;
             if upgraded || op == Operation::Upgrade {
                 return Ok(if upgraded {
                     "Обновление установлено."
@@ -181,29 +254,43 @@ impl Job {
             return Ok(String::new());
         }
         self.check()?;
-        ensure!(api.logged_in(), "Войдите на сайт через Steam.");
+        ensure!(api.logged_in(), Reason::Access);
         ensure!(
             !api.trust.keys()?.is_empty(),
             "Выпуск без ключа GrailWar. Для установки нужен подписанный дистрибутив проекта."
         );
-        ensure!(!b.maintenance, "Проводятся технические работы.");
-        let project = ProjectContext::legacy();
-        let game = project.inspect(&h.root, s.display)?.game;
-        let server = s.select(&b).context("Выберите доступный сервер.")?;
-        ensure!(
-            server.generation > 0,
-            "Игровые ресурсы временно недоступны."
-        );
-        let early = op == Operation::Prelaunch || auto && s.prelaunch && server.joinable();
+        ensure!(!b.maintenance, Reason::Selection);
+        let project = {
+            let library = h.library.lock();
+            if joining && project_id != LEGACY_PROJECT {
+                ensure!(
+                    library
+                        .card(project_id)
+                        .is_some_and(|p| p.capabilities.iter().any(|c| c == "sessions")),
+                    Reason::Access
+                );
+            }
+            library.context(project_id).context(Reason::Selection)?
+        };
+        let game = project
+            .inspect(&h.root, s.display)
+            .context(Reason::Steam)?
+            .game;
+        let server = s.select(&b).context(Reason::Selection)?;
+        ensure!(server.generation > 0, Reason::Selection);
+        let early = op == Operation::Prelaunch
+            || auto && project.preload && s.prelaunch && server.joinable();
         let menu = if joining { h.open_menu() } else { None };
         if joining || early {
-            b.allow(&server.id, &game.build)?;
+            ensure!(server.joinable(), Reason::Selection);
+            b.allow(&server.id, &game.build)
+                .context(Reason::Unsupported)?;
             if joining {
                 let target = target.context("Сначала выберите доступную игру.")?;
                 ensure!(
                     target.server == server.id
                         && Some(target.event) == server.play.as_ref().map(|p| p.event),
-                    "Доступная игра изменилась. Проверьте назначение и повторите вход."
+                    Reason::Selection
                 );
             }
         } else {
@@ -211,7 +298,7 @@ impl Job {
                 b.gmod_builds
                     .as_ref()
                     .is_some_and(|v| v.contains(&game.build)),
-                "Эта сборка игры не разрешена."
+                Reason::Unsupported
             );
         }
         *h.pinned.lock() = Some(server.id.clone());
@@ -219,14 +306,11 @@ impl Job {
         self.updating();
         let start = Instant::now();
         if server.channel != "production" {
-            ensure!(
-                api.me().await?.staff,
-                "Тестовый сервер доступен только разработчикам."
-            );
+            ensure!(api.me().await?.staff, Reason::Access);
         }
-        let device = Device::load(&h.root, s.consent)?;
+        let device = Device::load(&h.root, s.consent).context(Reason::Access)?;
         let id = api.register(&device).await?;
-        h.save_timing("Регистрация устройства", start);
+        h.save_timing(project_id, "Регистрация устройства", start);
         self.check()?;
         let start = Instant::now();
         let update = install::Update {
@@ -242,6 +326,7 @@ impl Job {
             notify: {
                 let state = h.clone();
                 let handle = self.app.clone();
+                let operation = self.handle.clone();
                 let last = Mutex::new((String::new(), Instant::now()));
                 Arc::new(move |p| {
                     let mut previous = last.lock();
@@ -250,7 +335,7 @@ impl Job {
                         || p.done == p.total
                     {
                         *previous = (p.phase.clone(), Instant::now());
-                        state.update(&handle, p)
+                        state.update(&handle, &operation, p)
                     }
                 })
             },
@@ -262,14 +347,14 @@ impl Job {
         if let Some(game) = prepared.running() {
             *h.running.lock() = Some(game);
         }
-        h.save_timing("Проверка и подготовка клиента", start);
+        h.save_timing(project_id, "Проверка и подготовка клиента", start);
         self.check()?;
         if early {
-            h.update(&self.app, progress("prelaunch", 0, 0));
+            h.update(&self.app, &self.handle, progress("prelaunch", 0, 0));
             let at = Instant::now();
             let open = prepared.open_menu().await?;
             *h.menu.lock() = Some(Arc::new(open));
-            h.save_timing("Старт процесса GMod", at);
+            h.save_timing(project_id, "Старт процесса GMod", at);
             return Ok(
                 "GMod запускается. Дождитесь главного меню и нажмите «Войти» в лаунчере.".into(),
             );
@@ -296,7 +381,7 @@ impl Job {
                 None
             };
             *h.map.lock() = stage.clone();
-            *h.progress.lock() = None;
+            h.work.lock().connecting(&self.handle);
             h.view.send_modify(|v| v.state = Activity::Connecting);
             h.publish(&self.app);
             let key = format!(
@@ -309,9 +394,9 @@ impl Job {
             let mark = || {
                 let (start, prepare) = *times.lock();
                 let ms = start.elapsed().as_millis() as u64;
-                let mut stats = h.times.lock();
+                let mut stats = crate::library::joins(&h.root, project_id);
                 if stats.key != key {
-                    *stats = crate::model::JoinTimes {
+                    stats = crate::model::JoinTimes {
                         key: key.clone(),
                         ..Default::default()
                     };
@@ -324,9 +409,7 @@ impl Job {
                 } else {
                     stats.normal = Some(ms)
                 }
-                if let Ok(data) = serde_json::to_vec(&*stats) {
-                    let _ = gw_session::atomic(&h.root.join("join-times.json"), &data);
-                }
+                let _ = crate::library::save_joins(&h.root, project_id, &stats);
             };
             prepared
                 .launch(s.cache_mib, h.view.clone(), stage.as_deref(), &mark, |_| {
@@ -354,9 +437,8 @@ impl Drop for Job {
         *self.hub.handoff.lock() = false;
         *self.hub.pinned.lock() = None;
         self.hub.view.send_modify(|v| v.state = Activity::Launcher);
-        *self.hub.progress.lock() = None;
+        self.hub.work.lock().finish(&self.handle);
         self.hub.configure();
-        *self.hub.cancel.lock() = None;
         self.hub.publish(&self.app);
     }
 }
@@ -371,20 +453,43 @@ pub async fn perform(
     app: AppHandle,
     account: State<'_, Account>,
     state: State<'_, Arc<Hub>>,
+    project_id: String,
     operation: Operation,
     target: Option<PlayTarget>,
-) -> Reply<String> {
-    let job = Job::begin(app.clone(), state.inner().clone(), operation).map_err(error)?;
-    let api = account.api.read().await.clone();
-    let settings = state.settings.lock().clone();
+) -> std::result::Result<String, Failure> {
+    let (api, job, settings) = {
+        let api = account.api.read().await;
+        let (job, settings) =
+            Job::begin(app.clone(), state.inner().clone(), &project_id, operation).map_err(
+                |e| Failure::rejected(&project_id, Reason::classify(&e, operation, None)),
+            )?;
+        (api.clone(), job, settings)
+    };
     let result = job.execute(api.clone(), settings, operation, target).await;
     if adapter::needs_recovery(&state.root) {
         watch_game(app, state.inner().clone(), api.trust.clone());
     }
-    result.map_err(error)
+    result.map_err(|e| {
+        let mut work = state.work.lock();
+        let event = work.snapshot().and_then(|job| job.progress);
+        let reason = Reason::classify(
+            &e,
+            operation,
+            event.as_ref().map(|p| p.progress.phase.as_str()),
+        );
+        work.failure(&job.handle, reason)
+    })
 }
 #[tauri::command]
-pub fn enter_map(state: State<'_, Arc<Hub>>) -> Reply<()> {
+pub fn enter_map(
+    state: State<'_, Arc<Hub>>,
+    project_id: String,
+    operation_id: String,
+) -> Reply<()> {
+    let work = state.work.lock();
+    if !work.owns(&project_id, &operation_id) || !work.can_cancel() {
+        return Err("Сессия уже завершена.".into());
+    }
     let stage = state
         .map
         .lock()
@@ -394,10 +499,17 @@ pub fn enter_map(state: State<'_, Arc<Hub>>) -> Reply<()> {
     stage.request().map_err(error)
 }
 #[tauri::command]
-pub fn cancel(state: State<'_, Arc<Hub>>) {
-    if let Some(token) = state.cancel.lock().as_ref() {
-        token.cancel()
+pub fn cancel(
+    app: AppHandle,
+    state: State<'_, Arc<Hub>>,
+    project_id: String,
+    operation_id: String,
+) -> Reply<()> {
+    if !state.work.lock().cancel(&project_id, &operation_id) {
+        return Err("Отмена этой операции недоступна.".into());
     }
+    state.publish(&app);
+    Ok(())
 }
 
 pub fn watch_game(app: AppHandle, h: Arc<Hub>, trust: gw_session::Trust) {
@@ -408,8 +520,8 @@ pub fn watch_game(app: AppHandle, h: Arc<Hub>, trust: gw_session::Trust) {
         let result = loop {
             let restore = {
                 // Reserve the gap between jobs before handing off to the blocking pool.
-                let active = h.cancel.lock();
-                if active.is_some() {
+                let active = h.work.lock();
+                if active.active() {
                     false
                 } else {
                     match adapter::game_running() {
@@ -442,6 +554,7 @@ pub fn watch_game(app: AppHandle, h: Arc<Hub>, trust: gw_session::Trust) {
         h.watching
             .store(false, std::sync::atomic::Ordering::Release);
         *h.recovery.lock() = result;
+        h.configure();
         h.publish(&app);
     });
 }

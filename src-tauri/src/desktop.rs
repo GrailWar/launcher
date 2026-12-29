@@ -62,24 +62,42 @@ pub async fn login(app: AppHandle, account: State<'_, Account>) -> Reply<Pairing
     Ok(display)
 }
 #[tauri::command]
-pub async fn exchange(account: State<'_, Account>, id: String) -> Reply<Option<Profile>> {
+pub async fn exchange(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<crate::model::Hub>>,
+    account: State<'_, Account>,
+    id: String,
+) -> Reply<Option<Profile>> {
     let mut pending = account.pending.lock().await;
     let p = pending
         .as_ref()
         .filter(|p| p.data.id == id && p.data.expires > gw_session::now())
         .ok_or("Срок подтверждения истёк.")?;
-    let mut api = account.api.read().await.clone();
+    let mut current = account.api.write().await;
+    state.can_switch_account().map_err(error)?;
+    let mut api = current.clone();
     let profile = api.exchange(p).await.map_err(error)?;
     if profile.is_some() {
-        *account.api.write().await = api;
+        state.account_changed(&app, api.account_key());
+        *current = api;
         *pending = None;
     }
     Ok(profile)
 }
 #[tauri::command]
-pub async fn logout(account: State<'_, Account>) -> Reply<()> {
+pub async fn logout(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<crate::model::Hub>>,
+    account: State<'_, Account>,
+) -> Reply<()> {
     *account.pending.lock().await = None;
-    account.api.write().await.logout().await.map_err(error)
+    let mut api = account.api.write().await;
+    state.can_switch_account().map_err(error)?;
+    let result = api.logout().await.map_err(error);
+    if !api.logged_in() {
+        state.account_changed(&app, api.account_key());
+    }
+    result
 }
 #[tauri::command]
 pub async fn page(

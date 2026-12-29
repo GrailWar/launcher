@@ -1,16 +1,19 @@
-import {$,esc,hide,html,ib,icon,modal,show} from './ui'
-import {phases,type Overview} from './views'
+import {$,esc,hide,html,ib,icon,invoke,modal,show} from './ui'
+import {current,unavailable,type Project} from './project'
+import type {Overview} from './views'
 
-// Only Garry's Mod has a launch adapter in the v1 client.
-const projects=[
-  {id:'grailwar',name:'GrailWar',subtitle:'Garry’s Mod'},
-  {id:'enua',name:'Enua',subtitle:'Minecraft Java Edition'}
-] as const
-type ProjectId=typeof projects[number]['id']
-const projectButton=(p:typeof projects[number],card=false)=>
-  `<button class="${card?'project-card':'project-icon'} ${p.id}" data-action="project-${p.id}"
-    aria-label="${p.name} · ${p.subtitle}" title="${p.name} · ${p.subtitle}">
-    <span class="cover"></span>${card?`<span><b>${p.name}</b>${p.subtitle}</span>${icon('right')}`:''}</button>`
+let projects:Project[]=[]
+let selection=''
+let artwork=''
+let catalogKey=''
+const illustration=(p?:Project)=>p?.cover==='enua'?'enua':p?.cover==='grailwar'?'grailwar':'standard'
+function projectButton(p:Project,card=false){
+  const label=esc(`${p.name} · ${p.game_name}`)
+  const initial=illustration(p)==='standard'?esc(Array.from(p.name)[0]?.toUpperCase()):''
+  return `<button type="button" class="${card?'project-card':'project-icon'} ${illustration(p)}" data-action="project-${esc(p.project_id)}"
+    aria-label="${label}" title="${label}">
+    <span aria-hidden="true" class="cover" data-art="${esc(p.cover_hash||'')}">${initial}</span>${card?`<span><b>${esc(p.name)}</b>${esc(p.game_name)}</span>${icon('right')}`:''}</button>`
+}
 
 // Custom lettering. The elongated central stroke carries the four-pointed star of the emblem.
 const wordmark=`<svg viewBox="0 0 513 108" aria-hidden="true" fill="currentColor" fill-rule="evenodd">
@@ -36,37 +39,89 @@ const enuaWordmark=`<svg viewBox="0 0 386 108" aria-hidden="true" fill="currentC
 export function mountLibrary(){
   $('#rail').innerHTML=`<div class="brand" data-tauri-drag-region><img alt="GrailWar" src="/logo.png"></div>
     ${ib('library','Все проекты','library',21)}
-    <div class="project-list">${projects.map(p=>projectButton(p)).join('')}</div>
+    <div class="project-list" role="group" aria-label="Проекты"></div>
     <div class="flex-gap" data-tauri-drag-region></div>
-    ${ib('downloads','Загрузки','download',21)}
-    ${ib('settings','Настройки','settings',22)}`
-  $('#project-title').innerHTML=wordmark
-  $('#next-title').innerHTML=enuaWordmark
-  selectProject('grailwar')
+    ${ib('downloads','Загрузки','download',21)}`
+  $('#account').insertAdjacentHTML('beforebegin',ib('settings','Настройки','settings',21,'header-settings'))
 }
 
 export function library(){
-  show('Все проекты',`<div class="library-list">${projects.map(p=>projectButton(p,true)).join('')}</div>`,'library','GrailWar')
+  show('Все проекты',projects.length?`<div class="library-list">${projects.map(p=>projectButton(p,true)).join('')}</div>`
+    :'<p>Нет доступных проектов. Проверьте подключение и доступ к библиотеке.</p><button class="lite" data-action="reload">Обновить</button>','library','GrailWar')
+  applyArtwork()
 }
 
-export const inPreview=()=>$('#launcher').dataset.project==='enua'
-export function selectProject(id:ProjectId){
-  $('#launcher').dataset.project=id
-  $('#hero').hidden=inPreview()
-  $('#preview').hidden=!inPreview()
+// The webview never accepts a remote URL. Rust checks the public GitHub
+// origin, size, WebP dimensions and content hash before returning an image.
+const covers=new Map<string,string>()
+function applyArtwork(){
+  const paint=(node:HTMLElement,hash:string)=>{
+    const url=covers.get(hash)
+    node.style.backgroundImage=url?`url("${url}")`:''
+    if(url&&node.classList.contains('cover'))node.textContent=''
+  }
+  paint($('#scene'),artwork)
+  document.querySelectorAll<HTMLElement>('[data-art]').forEach(n=>paint(n,n.dataset.art||''))
+}
+function image(p?:Project){
+  const hash=p?.cover_hash||''
+  if(artwork===hash)return
+  artwork=hash
+  applyArtwork()
+  if(!p||!hash||covers.has(hash))return
+  void invoke<string>('project_cover',{projectId:p.project_id,hash}).then(value=>{
+    if(!value.startsWith('data:image/webp;base64,')||!projects.some(item=>item.cover_hash===hash))return
+    if(covers.size>=6)covers.delete(covers.keys().next().value!)
+    covers.set(hash,value)
+    applyArtwork()
+  }).catch(()=>{/* Built-in artwork remains available offline. */})
+}
+export const inPreview=()=>!$('#preview').hidden
+export function updateLibrary(data:Overview){
+  const p=current(data),id=data.project_id
+  const key=JSON.stringify(data.projects)
+  const changed=key!==catalogKey
+  if(changed){
+    projects=data.projects
+    catalogKey=key
+    for(const hash of covers.keys())if(!projects.some(item=>item.cover_hash===hash))covers.delete(hash)
+    html($('.project-list'),projects.map(p=>projectButton(p)).join(''))
+    if(modal().open&&modal().className==='library')library()
+    applyArtwork()
+  }
+  if(!changed&&selection===id)return
+  if(selection!==id&&modal().open)hide()
+  selection=id
+  const preview=unavailable(p)
+  const shell=$('#launcher')
+  shell.dataset.project=id
+  shell.dataset.cover=illustration(p)
+  $('#hero').hidden=!!preview
+  $('#preview').hidden=!preview
+  const section=preview?'#preview':'#hero'
+  const title=$(preview?'#next-title':'#project-title')
+  const original=id==='grailwar'&&p?.name==='GrailWar'
+  const enua=id==='enua'&&p?.name==='Enua'
+  const name=p?.name||'Библиотека'
+  title.setAttribute('aria-label',original?'GrailWar — Война за Грааль':name)
+  title.setAttribute('title',name)
+  title.classList.toggle('text-title',!original&&!enua)
+  html(title,original?wordmark:enua?enuaWordmark:esc(name))
+  html($(section+' .game-label'),p?`${esc(p.game_name)} <i></i> Roleplay`:'GrailWar')
+  if(preview){
+    $('#preview .soon').textContent=preview.label
+    $('#preview p').textContent=preview.description
+    const button=$('#preview .launch')
+    button.textContent=preview.button
+    button.dataset.action=preview.action
+  }
+  const home=$('#return-game')
+  const main=projects.find(c=>c.project_id==='grailwar')||projects.find(c=>!unavailable(c))
+  const other=main&&main.project_id!==id?main:undefined
+  home.dataset.action=other?'project-'+other.project_id:'library'
+  home.textContent=other?'Вернуться в '+other.name:'Все проекты'
   $('#rail').querySelectorAll<HTMLButtonElement>('.project-icon').forEach(button=>{
     button.setAttribute('aria-pressed',String(button.dataset.action==='project-'+id))
   })
-  if(modal()?.open)hide()
-}
-
-export function downloads(data:Overview){
-  if(!modal().open||modal().className!=='downloads'){
-    show('Загрузки','<div id="download-details"></div>','downloads','GrailWar')
-  }
-  const p=data.progress
-  const label=p?phases[p.phase]||'Подготовка':'Нет активных загрузок'
-  html($('#download-details'),p
-    ?`<p>${p.phase==='launcher'?'GrailWar Launcher':'GrailWar · Garry’s Mod'}</p>${$('#transfer').innerHTML}`
-    :`<div class="empty-downloads">${icon('download',30)}<b>${esc(label)}</b></div>`)
+  image(p)
 }

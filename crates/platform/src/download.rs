@@ -103,15 +103,25 @@ fn allowed(url: &Url, mirrors: &[String]) -> bool {
             || h.ends_with(".githubusercontent.com")
             || mirrors.iter().any(|m| m == h))
 }
+#[derive(Debug)]
+pub struct DiskFull(u64);
+impl std::fmt::Display for DiskFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Недостаточно места. Требуется ещё {} МиБ.",
+            self.0.div_ceil(1024 * 1024)
+        )
+    }
+}
+impl std::error::Error for DiskFull {}
 pub fn require_space(available: u64, needed: u64) -> Result<()> {
-    ensure!(
-        available >= needed.saturating_add(32 * 1024 * 1024),
-        "Недостаточно места. Требуется ещё {} МиБ.",
-        needed
-            .saturating_add(32 * 1024 * 1024)
-            .saturating_sub(available)
-            .div_ceil(1024 * 1024)
-    );
+    let deficit = needed
+        .saturating_add(32 * 1024 * 1024)
+        .saturating_sub(available);
+    if deficit != 0 {
+        return Err(DiskFull(deficit).into());
+    }
     Ok(())
 }
 impl Downloader {

@@ -1,11 +1,18 @@
 use crate::desktop::{self, Account, Reply, error};
+use crate::{
+    library::{self, Library},
+    work::{Reason, Work},
+};
 use anyhow::{Context, Result, ensure};
 use gw_platform::{
-    adapter::{self, ProjectContext, RunningGame},
-    api::{Api, Bootstrap, Server},
+    adapter::{self, RunningGame},
+    api::{Api, Bootstrap, ProjectDirectory, Server},
+    catalog::LEGACY_PROJECT,
     download::{Limits, Progress},
     graphics::{self, Graphics},
-    install, steam,
+    install,
+    operations::Operation,
+    projects, steam,
 };
 use gw_presence::{State as Activity, Status, View};
 use gw_session::{VERSION, atomic};
@@ -19,7 +26,6 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, watch};
-use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -54,7 +60,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.graphics.modules.len() <= 256
                 && self.graphics.modules.keys().all(|k| gwp::valid_id(k)),
@@ -92,7 +98,6 @@ pub struct Feed {
     pub error: Option<String>,
     pub checked: Option<Instant>,
     pub refreshed: Option<Instant>,
-    pub account_key: String,
 }
 impl Feed {
     fn age(&self) -> u64 {
@@ -134,50 +139,26 @@ pub struct Hub {
     pub root: PathBuf,
     pub watching: std::sync::atomic::AtomicBool,
     pub recovery: Mutex<Recovery>,
-    pub settings: Mutex<Settings>,
+    pub library: Mutex<Library>,
     pub view: watch::Sender<View>,
     pub status: watch::Receiver<Status>,
-    pub feed: Mutex<Feed>,
-    pub cancel: Mutex<Option<CancellationToken>>,
-    pub progress: Mutex<Option<Progress>>,
+    pub work: Mutex<Work>,
     pub wake: Notify,
     pub refresh: tokio::sync::Mutex<()>,
     pub pinned: Mutex<Option<String>>,
-    pub timers: Mutex<Vec<(String, u64)>>,
+    pub timers: Mutex<Vec<(String, String, u64)>>,
     pub menu: Mutex<Option<Arc<gw_platform::standby::Menu>>>,
     pub running: Mutex<Option<RunningGame>>,
     pub handoff: Mutex<bool>,
     pub map: Mutex<Option<Arc<gw_platform::play::MapLoad>>>,
-    pub times: Mutex<JoinTimes>,
 }
 impl Hub {
     pub fn create(
         root: PathBuf,
+        account: String,
     ) -> Result<(Arc<Self>, watch::Receiver<View>, watch::Sender<Status>)> {
-        let history = root.join("join-times.json");
-        let times = history
-            .symlink_metadata()
-            .ok()
-            .filter(|m| m.is_file() && !gwp::link(m) && m.len() < 4096)
-            .and_then(|_| std::fs::read(&history).ok())
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
-        let path = root.join("settings.json");
-        let prefs = if path.exists() {
-            (|| -> Result<Settings> {
-                let meta = path.symlink_metadata()?;
-                ensure!(
-                    meta.is_file() && !gwp::link(&meta) && meta.len() < 32768,
-                    "Ошибка настройки."
-                );
-                let p: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
-                p.validate()?;
-                Ok(p)
-            })()
-            .unwrap_or_default()
-        } else {
-            Settings::default()
-        };
+        let library = Library::new(&root, account);
+        let prefs = library.prefs(LEGACY_PROJECT);
         let (view, rx) = watch::channel(View {
             enabled: prefs.discord,
             ..View::default()
@@ -192,12 +173,10 @@ impl Hub {
                 watching: Default::default(),
                 recovery: Mutex::default(),
                 root,
-                settings: Mutex::new(prefs),
+                library: Mutex::new(library),
                 view,
                 status: observe,
-                feed: Mutex::default(),
-                cancel: Mutex::default(),
-                progress: Mutex::default(),
+                work: Mutex::default(),
                 wake: Notify::new(),
                 refresh: tokio::sync::Mutex::new(()),
                 pinned: Mutex::default(),
@@ -206,15 +185,40 @@ impl Hub {
                 running: Mutex::default(),
                 handoff: Mutex::default(),
                 map: Mutex::default(),
-                times: Mutex::new(times),
             }),
             rx,
             status,
         ))
     }
+    pub fn can_switch_account(&self) -> Result<()> {
+        ensure!(
+            !self.work.lock().active() && self.running.lock().is_none(),
+            "Сначала завершите операцию и закройте игру."
+        );
+        Ok(())
+    }
+    pub fn account_changed(&self, app: &AppHandle, key: String) {
+        *self.library.lock() = Library::new(&self.root, key);
+        self.work.lock().reset_history();
+        self.timers.lock().clear();
+        self.configure();
+        self.publish(app);
+    }
+    pub fn active_project(&self) -> String {
+        let library = self.library.lock();
+        self.work
+            .lock()
+            .snapshot()
+            .map(|j| j.project_id)
+            .or_else(|| self.running.lock().as_ref().map(|g| g.project().to_owned()))
+            .unwrap_or_else(|| library.selected.clone())
+    }
     pub fn configure(&self) {
-        let s = self.settings.lock().clone();
-        let data = self.feed.lock().snapshot();
+        let id = self.active_project();
+        let (s, data) = {
+            let library = self.library.lock();
+            (library.prefs(&id), library.feed(&id))
+        };
         let pinned = self.pinned.lock().clone();
         self.view.send_modify(|v| {
             v.enabled = s.discord;
@@ -231,18 +235,25 @@ impl Hub {
                 .and_then(Server::online);
         });
     }
-    fn prefs(&self, new: Settings, previous: &Settings) -> Result<()> {
+    fn prefs(&self, id: &str, new: Settings, previous: &Settings) -> Result<()> {
         new.validate()?;
         {
-            let mut s = self.settings.lock();
+            let mut library = self.library.lock();
+            let s = library.prefs(id);
             ensure!(
                 s.server == previous.server && s.graphics.modules == previous.graphics.modules,
                 "Настройки изменились. Откройте их ещё раз."
             );
             let modules_changed = new.graphics.modules != s.graphics.modules;
+            ensure!(
+                !self.work.lock().snapshot().is_some_and(
+                    |job| job.project_id == id && job.kind == crate::actions::Operation::Remove
+                ),
+                "Дождитесь удаления проекта."
+            );
             if new.server != s.server || modules_changed {
                 ensure!(
-                    self.cancel.lock().is_none(),
+                    !self.work.lock().active() && self.running.lock().is_none(),
                     "Сначала завершите текущую операцию."
                 );
             }
@@ -252,11 +263,7 @@ impl Hub {
                     "Дождитесь завершения игры и восстановления файлов."
                 );
             }
-            atomic(
-                &self.root.join("settings.json"),
-                &serde_json::to_vec_pretty(&new)?,
-            )?;
-            *s = new;
+            library.save(&self.root, id, new)?;
         }
         self.configure();
         self.wake.notify_one();
@@ -278,72 +285,141 @@ impl Hub {
         self.running.lock().take();
         Ok(())
     }
-    pub fn game(&self) -> Result<steam::Game> {
-        Ok(ProjectContext::legacy()
-            .inspect(&self.root, self.settings.lock().display)?
-            .game)
+    pub fn game(&self, id: &str) -> Result<steam::Game> {
+        let (context, display) = {
+            let l = self.library.lock();
+            (l.context(id)?, l.prefs(id).display)
+        };
+        Ok(context.inspect(&self.root, display)?.game)
     }
-    pub fn update(&self, app: &AppHandle, p: Progress) {
-        *self.progress.lock() = Some(p.clone());
-        let _ = app.emit("progress", p);
+    pub fn update(&self, app: &AppHandle, op: &Operation, p: Progress) {
+        let (event, boundary) = {
+            let mut work = self.work.lock();
+            let before = work.can_cancel();
+            let event = work.report(op, p);
+            (event, before != work.can_cancel())
+        };
+        if let Some(event) = event {
+            let _ = app.emit("progress", event);
+            if boundary {
+                self.publish(app);
+            }
+        }
     }
     pub fn publish(&self, app: &AppHandle) {
         let _ = app.emit("change", ());
     }
-    pub fn save_timing(&self, phase: &str, at: Instant) {
+    pub fn save_timing(&self, id: &str, phase: &str, at: Instant) {
         let mut times = self.timers.lock();
         if times.len() >= 24 {
             times.remove(0);
         }
-        times.push((phase.to_string(), at.elapsed().as_millis() as u64));
+        times.push((
+            id.into(),
+            phase.to_string(),
+            at.elapsed().as_millis() as u64,
+        ));
     }
-    pub async fn fetch(&self, app: &AppHandle, api: &Api, force: bool) -> Result<Bootstrap> {
+    pub async fn fetch(
+        &self,
+        app: &AppHandle,
+        api: &Api,
+        id: &str,
+        force: bool,
+    ) -> Result<Bootstrap> {
         let _guard = self.refresh.lock().await;
         let account_key = api.account_key();
-        let reload = {
-            let mut f = self.feed.lock();
-            if f.account_key != account_key {
-                *f = Feed {
-                    account_key,
-                    ..Default::default()
-                };
-            }
-            if f.error.is_none()
-                && f.checked
-                    .is_some_and(|v| v.elapsed() < Duration::from_secs(3))
-                && (!force
-                    || f.refreshed
-                        .is_some_and(|v| v.elapsed() < Duration::from_secs(3)))
+        let (directory, cached, reload) = {
+            let l = self.library.lock();
+            ensure!(l.account == account_key, "Учётная запись изменилась.");
+            let refresh_after = if force { 3 } else { 300 };
+            let due = l
+                .checked
+                .is_none_or(|t| t.elapsed().as_secs() >= refresh_after);
+            let feed = l.feeds.get(id);
+            if !due
+                && let Some(f) = feed
+                && f.error.is_none()
+                && f.age() < 3
+                && (!force || f.refreshed.is_some_and(|v| v.elapsed().as_secs() < 3))
                 && let Some(b) = f.snapshot()
             {
                 return Ok(b);
             }
-            force
-                || f.boot.is_none()
-                || f.refreshed
-                    .is_none_or(|v| v.elapsed() > Duration::from_secs(300))
+            let cached = feed.and_then(|f| f.boot.clone());
+            let reload = force
+                || cached.is_none()
+                || feed
+                    .and_then(|f| f.refreshed)
+                    .is_none_or(|v| v.elapsed().as_secs() >= 300);
+            (due.then(|| l.directory.clone()), cached, reload)
         };
         let start = Instant::now();
-        let result = if reload {
-            api.bootstrap().await
-        } else {
-            api.status().await.and_then(|rows| {
-                let mut b = self.feed.lock().boot.clone().context("Нет конфигурации.")?;
-                b.servers = rows;
-                Ok(b)
-            })
-        };
-        {
-            let mut f = self.feed.lock();
-            if let Ok(b) = &result {
-                f.checked = Some(start);
-                f.error = None;
-                if reload {
-                    f.refreshed = Some(start)
+        let (cards, bootstrap) = tokio::join!(
+            async {
+                match directory {
+                    Some(d) => Some(api.projects(&d).await),
+                    None => None,
                 }
-                f.boot = Some(b.clone());
-            } else if let Err(e) = &result {
-                f.error = Some(e.to_string())
+            },
+            async {
+                if reload {
+                    api.bootstrap().await
+                } else {
+                    cached.context("Нет конфигурации.")
+                }
+            }
+        );
+        let (available, enabled) = {
+            let mut l = self.library.lock();
+            ensure!(l.account == account_key, "Учётная запись изменилась.");
+            if let Some(reply) = cards {
+                match reply {
+                    Ok(d) => {
+                        l.replace(&self.root, d);
+                        l.checked = Some(start);
+                    }
+                    Err(_) => {
+                        // Private cards are never returned from an unverified
+                        // cache. A working v1 bootstrap can still serve GMod.
+                        l.replace(&self.root, ProjectDirectory::legacy());
+                        l.checked = None;
+                    }
+                }
+            }
+            (l.card(id).is_some(), l.context(id).is_ok())
+        };
+        let result = async {
+            ensure!(available, "Проект недоступен.");
+            let mut boot = bootstrap?;
+            if !enabled {
+                boot.servers.clear();
+            } else if id != LEGACY_PROJECT {
+                boot.servers = api.project_servers(id).await?;
+            } else if !reload {
+                boot.servers = api.status().await?;
+            }
+            Ok::<_, anyhow::Error>(boot)
+        }
+        .await;
+        {
+            let mut l = self.library.lock();
+            ensure!(l.account == account_key, "Учётная запись изменилась.");
+            if available {
+                let f = l.feeds.entry(id.into()).or_default();
+                if let Ok(b) = &result {
+                    f.checked = Some(start);
+                    f.error = None;
+                    if reload {
+                        f.refreshed = Some(start)
+                    }
+                    f.boot = Some(b.clone());
+                } else {
+                    f.error = Some("network".into());
+                    if id != LEGACY_PROJECT {
+                        f.boot = None;
+                    }
+                }
             }
         }
         self.configure();
@@ -352,7 +428,11 @@ impl Hub {
     }
     fn check_interval(&self) -> Duration {
         // One backend query serves the server picker and Discord. Never contact game ports.
-        if self.feed.lock().error.is_some() {
+        let failed = {
+            let l = self.library.lock();
+            l.feeds.get(&l.selected).is_some_and(|f| f.error.is_some())
+        };
+        if failed {
             return Duration::from_secs(60);
         }
         let v = self.view.borrow();
@@ -365,7 +445,18 @@ impl Hub {
     pub async fn poll(self: Arc<Self>, app: AppHandle) {
         loop {
             let api = app.state::<Account>().api.read().await.clone();
-            let _ = self.fetch(&app, &api, false).await;
+            let id = self.library.lock().selected.clone();
+            let _ = self.fetch(&app, &api, &id, false).await;
+            // A card can disappear while polling. Keep the newly selected
+            // card and the owner of the current Discord activity up to date.
+            let selected = self.library.lock().selected.clone();
+            let active = self.active_project();
+            if selected != id && !selected.is_empty() {
+                let _ = self.fetch(&app, &api, &selected, false).await;
+            }
+            if active != id && active != selected && self.library.lock().card(&active).is_some() {
+                let _ = self.fetch(&app, &api, &active, false).await;
+            }
             let checked = Instant::now();
             let mut expired = false;
             loop {
@@ -401,26 +492,93 @@ fn player_config(boot: Bootstrap) -> Value {
 
 #[tauri::command]
 pub fn overview(state: State<'_, Arc<Hub>>) -> Value {
-    let h = state.inner();
-    let (boot, err) = {
-        let f = h.feed.lock();
-        (
-            f.snapshot(),
-            f.error.as_ref().map(|_| "Не удалось связаться с сайтом."),
-        )
+    snapshot(state.inner())
+}
+fn snapshot(h: &Hub) -> Value {
+    let l = h.library.lock();
+    let id = &l.selected;
+    let err = l.feeds.get(id).and_then(|f| f.error.as_deref());
+    let (operation, outcome) = {
+        let work = h.work.lock();
+        (work.snapshot(), work.previous(id))
     };
+    let own = operation.as_ref().is_some_and(|job| &job.project_id == id);
     let status = *h.status.borrow();
     let (state, label) = {
         let v = h.view.borrow();
-        (v.state, v.state.label())
+        let activity = if own { v.state } else { Activity::Launcher };
+        (activity, activity.label())
     };
-    let menu = h.open_menu().is_some();
-    let connect = *h.handoff.lock();
-    let stage = h.map.lock().as_ref().map(|m| m.phase());
+    let menu = h.open_menu().is_some_and(|m| m.project() == id);
+    let connect = own && *h.handoff.lock();
+    let stage = if own {
+        h.map.lock().as_ref().map(|m| m.phase())
+    } else {
+        None
+    };
     let recovery = *h.recovery.lock();
-    json!({"config":boot.map(player_config),"problem":err,"recovery":recovery,"settings":h.settings.lock().clone(),"menu":menu,"connect":connect,"mapStage":stage,
-        "discord":status,"activity":state,"label":label,"progress":h.progress.lock().clone(),
-        "busy":h.cancel.lock().is_some(),"version":VERSION})
+    let blocked = !own
+        && (operation.is_some()
+            || h.running
+                .lock()
+                .as_ref()
+                .is_some_and(|g| g.project() != id || !menu));
+    let progress = operation
+        .as_ref()
+        .filter(|_| own)
+        .and_then(|j| j.progress.as_ref());
+    json!({"project_id":id,"projects":l.cards(),"config":l.feed(id).map(player_config),
+        "problem":err,"recovery":recovery,"settings":l.prefs(id),"menu":menu,"connect":connect,"mapStage":stage,
+        "discord":status,"activity":state,"label":label,"progress":progress,"operation":operation,"outcome":outcome,
+        "busy":own,"blocked":blocked,"version":VERSION})
+}
+#[tauri::command]
+pub async fn select_project(
+    app: AppHandle,
+    state: State<'_, Arc<Hub>>,
+    account: State<'_, Account>,
+    project_id: String,
+) -> Reply<()> {
+    let api = account.api.read().await.clone();
+    {
+        let mut l = state.library.lock();
+        if l.account != api.account_key() {
+            return Err("Проверьте вход.".into());
+        }
+        l.select(&state.root, &project_id).map_err(error)?;
+    }
+    state.configure();
+    state.publish(&app);
+    let hub = state.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = hub.fetch(&app, &api, &project_id, false).await;
+    });
+    Ok(())
+}
+#[tauri::command]
+pub async fn project_cover(
+    state: State<'_, Arc<Hub>>,
+    project_id: String,
+    hash: String,
+) -> Reply<String> {
+    let allowed = || {
+        state
+            .library
+            .lock()
+            .card(&project_id)
+            .and_then(|card| card.cover_hash())
+            .is_some_and(|h| h == hash)
+    };
+    if !allowed() {
+        return Err("Обложка недоступна.".into());
+    }
+    let image = gw_platform::artwork::cover(&state.root, &hash)
+        .await
+        .map_err(|_| "Обложка недоступна.")?;
+    if !allowed() {
+        return Err("Проект изменился.".into());
+    }
+    Ok(image)
 }
 #[tauri::command]
 pub async fn refresh(
@@ -429,30 +587,44 @@ pub async fn refresh(
     account: State<'_, Account>,
 ) -> Reply<()> {
     let api = account.api.read().await.clone();
-    state
-        .fetch(&app, &api, true)
-        .await
-        .map(|_| ())
-        .map_err(error)
+    let id = state.library.lock().selected.clone();
+    let result = state.fetch(&app, &api, &id, true).await;
+    let selected = state.library.lock().selected.clone();
+    if selected.is_empty() {
+        return Ok(());
+    }
+    if selected != id {
+        return state
+            .fetch(&app, &api, &selected, false)
+            .await
+            .map(|_| ())
+            .map_err(error);
+    }
+    result.map(|_| ()).map_err(error)
 }
 #[tauri::command]
 pub async fn save(
     app: AppHandle,
     state: State<'_, Arc<Hub>>,
     account: State<'_, Account>,
+    project_id: String,
     settings: Settings,
 ) -> Reply<()> {
     settings.validate().map_err(error)?;
-    let previous = state.settings.lock().clone();
+    let previous = {
+        let l = state.library.lock();
+        l.require_selected(&project_id).map_err(error)?;
+        l.prefs(&project_id)
+    };
     if settings.graphics.modules != previous.graphics.modules {
-        if state.cancel.lock().is_some() || adapter::game_running().map_err(error)? {
+        if state.work.lock().active() || adapter::game_running().map_err(error)? {
             return Err("Дождитесь завершения игры и обновления.".into());
         }
         if settings.server != previous.server {
             return Err("Сначала выберите сервер.".into());
         }
-        let (boot, mut m) = catalog(&state, &account).await?;
-        let game = state.game().map_err(error)?;
+        let (boot, mut m) = catalog(&state, &account, &project_id).await?;
+        let game = state.game(&project_id).map_err(error)?;
         let prefs = settings.graphics.modules.clone();
         let original = previous.graphics.modules.clone();
         let trust = account.api.read().await.trust.clone();
@@ -473,12 +645,20 @@ pub async fn save(
         .map_err(error)?
         .map_err(error)?;
     }
-    state.prefs(settings, &previous).map_err(error)?;
+    state
+        .prefs(&project_id, settings, &previous)
+        .map_err(error)?;
     state.publish(&app);
     Ok(())
 }
 #[tauri::command]
-pub async fn choose_steam(app: AppHandle, state: State<'_, Arc<Hub>>, reset: bool) -> Reply<()> {
+pub async fn choose_steam(
+    app: AppHandle,
+    state: State<'_, Arc<Hub>>,
+    project_id: String,
+    reset: bool,
+) -> Reply<()> {
+    state.library.lock().context(&project_id).map_err(error)?;
     let selection = if reset {
         None
     } else {
@@ -488,8 +668,11 @@ pub async fn choose_steam(app: AppHandle, state: State<'_, Arc<Hub>>, reset: boo
         adapter::check_steam(&steam).map_err(error)?;
         Some(steam)
     };
-    let active = state.cancel.lock();
-    if active.is_some()
+    let library = state.library.lock();
+    library.require_selected(&project_id).map_err(error)?;
+    let active = state.work.lock();
+    if active.active()
+        || state.running.lock().is_some()
         || *state.recovery.lock() != Recovery::Idle
         || adapter::game_running().map_err(error)?
     {
@@ -507,8 +690,14 @@ pub async fn choose_steam(app: AppHandle, state: State<'_, Arc<Hub>>, reset: boo
 pub async fn diagnostics(
     state: State<'_, Arc<Hub>>,
     account: State<'_, Account>,
+    project_id: String,
     extended: bool,
 ) -> Reply<Value> {
+    state
+        .library
+        .lock()
+        .require_selected(&project_id)
+        .map_err(error)?;
     let s = state.inner().clone();
     let api = account.api.read().await.clone();
     if extended && !api.me().await.map_err(error)?.staff {
@@ -516,12 +705,15 @@ pub async fn diagnostics(
     }
     let trust = api.trust;
     tauri::async_runtime::spawn_blocking(move || {
-        let game = s.game();
-        let version = install::cached_version(&s.root);
-        let issue = if game.is_err() {Some("Проверьте установку Garry’s Mod в Steam.")}
-            else if version.is_err() {Some("Проверьте файлы GrailWar.")} else {None};
+        let game = s.game(&project_id);
+        let version = projects::version(&s.root,&project_id);
+        let issue = if version.is_err() {Some("Проверьте файлы проекта.")}
+            else if game.is_err() {Some("Проверьте установку Garry’s Mod в Steam.")} else {None};
         if !extended {
-            return json!({"game":game.is_ok(),"installed":version.is_ok_and(|v|v.is_some()),
+            let code=if version.is_err(){Some(Reason::Install)}else if game.is_err(){Some(Reason::Steam)}else{None};
+            let release=version.ok().flatten().map(|(n,c)|format!("{c}:{n}"));
+            return json!({"game":game.is_ok(),"installed":release.is_some(),"release":release,"code":code,
+                "resumable":projects::resumable(&s.root,&project_id).unwrap_or_default(),
                 "problem":issue,"updater":!trust.updater_key.is_empty()});
         }
         let gpu = graphics::probe();
@@ -533,13 +725,15 @@ pub async fn diagnostics(
                 .filter(|e| e.is_file() && !gwp::link(e))
                 .map(|e| e.len())
                 .sum::<u64>();
-        let times = s.times.lock().clone();
+        let times=library::joins(&s.root,&project_id);
+        let timers:Vec<_>=s.timers.lock().iter().filter(|(id,_,_)|id==&project_id)
+            .map(|(_,label,t)|(label.clone(),*t)).collect();
         json!({"game":game.as_ref().ok().map(|g|json!({"build":g.build,"branch":g.branch})),
             "installed":version.ok().flatten(),"problem":issue,"cache":bytes,
             "release_keys":trust.manifest_keys.len(),"package_keys":trust.package_keys.len(),
             "updater":!trust.updater_key.is_empty(),"vulkan":gpu.as_ref().ok(),
             "gpu_error":gpu.err().map(error),"game_running":adapter::game_running().ok(),
-            "free":fs2::available_space(&s.root).ok(),"timings":s.timers.lock().clone(),
+            "free":fs2::available_space(&s.root).ok(),"timings":timers,
             "joins":{"normal":times.normal,"menu":times.menu,"map":times.map,"preparation":times.preparation}})
     })
     .await
@@ -570,8 +764,9 @@ pub async fn state_events(app: AppHandle, hub: Arc<Hub>) {
                 if state==previous{continue}
                 if matches!(state,Activity::Connecting){started=Instant::now();}
                 if matches!(state,Activity::Playing{..}){
-                    hub.save_timing("Подключение и допуск",started);
-                    if hub.settings.lock().minimize
+                    let id=hub.active_project();
+                    hub.save_timing(&id,"Подключение и допуск",started);
+                    if hub.library.lock().prefs(&id).minimize
                         &&let Some(w)=app.get_webview_window("main"){let _=w.minimize();}
                 }
                 previous=state;
@@ -581,15 +776,22 @@ pub async fn state_events(app: AppHandle, hub: Arc<Hub>) {
     }
 }
 
-async fn catalog(h: &Hub, account: &Account) -> Reply<(Bootstrap, gwp::Manifest)> {
-    let boot = h
-        .feed
-        .lock()
-        .snapshot()
-        .ok_or("Обновите список серверов.")?;
-    let settings = h.settings.lock().clone();
-    let server = settings.select(&boot).ok_or("Выберите сервер.")?;
+async fn catalog(h: &Hub, account: &Account, id: &str) -> Reply<(Bootstrap, gwp::Manifest)> {
     let api = account.api.read().await.clone();
+    let (boot, settings) = {
+        let l = h.library.lock();
+        l.require_selected(id).map_err(error)?;
+        l.context(id).map_err(error)?;
+        if l.account != api.account_key() || l.feeds.get(id).is_none_or(|f| f.error.is_some()) {
+            return Err("Обновите список серверов.".into());
+        }
+        (l.feed(id).ok_or("Обновите список серверов.")?, l.prefs(id))
+    };
+    let server = settings.select(&boot).ok_or("Выберите сервер.")?;
+    if id != LEGACY_PROJECT {
+        let build = api.project_release(id, server).await.map_err(error)?;
+        return Ok((boot, build.manifest().clone()));
+    }
     let (_, m) = api
         .manifest(&server.channel)
         .await
@@ -601,14 +803,22 @@ async fn catalog(h: &Hub, account: &Account) -> Reply<(Bootstrap, gwp::Manifest)
     Ok((boot, m))
 }
 #[tauri::command]
-pub async fn modules(state: State<'_, Arc<Hub>>, account: State<'_, Account>) -> Reply<Value> {
-    let (boot, m) = catalog(&state, &account).await?;
+pub async fn modules(
+    state: State<'_, Arc<Hub>>,
+    account: State<'_, Account>,
+    project_id: String,
+) -> Reply<Value> {
+    let (boot, m) = catalog(&state, &account, &project_id).await?;
     let hub = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || -> Reply<Value> {
-        let game = hub.game().map_err(error)?;
-        let status = install::module_status(&hub.root, &m).map_err(error)?;
+        let game = hub.game(&project_id).map_err(error)?;
+        let status = install::project_module_status(&hub.root, &project_id, &m).map_err(error)?;
         let hardware = graphics::hardware_support(&m);
-        let settings = hub.settings.lock().graphics.clone();
+        let settings = {
+            let l = hub.library.lock();
+            l.require_selected(&project_id).map_err(error)?;
+            l.prefs(&project_id).graphics
+        };
         Ok(Value::Array(
             m.packages
                 .iter()
@@ -639,6 +849,50 @@ pub async fn modules(state: State<'_, Arc<Hub>>, account: State<'_, Account>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_tracks_the_job_while_navigation_changes() -> Result<()> {
+        let root = std::env::temp_dir().join(gw_platform::identity::random_id());
+        std::fs::create_dir(&root)?;
+        let (hub, _view, _status) = Hub::create(root.clone(), "player".into())?;
+        let mut directory = ProjectDirectory::legacy();
+        let mut card = directory.projects[0].clone();
+        card.project_id = "amber".into();
+        card.capabilities = vec!["assignment".into()];
+        directory.projects.push(card);
+        hub.library.lock().replace(&root, directory);
+        let job = hub
+            .work
+            .lock()
+            .begin(LEGACY_PROJECT, crate::actions::Operation::Play)?;
+        hub.work
+            .lock()
+            .report(&job, gw_platform::download::progress("download", 4, 10));
+        let current = snapshot(&hub);
+        assert_eq!(current["progress"]["operation_id"], job.id());
+        assert_eq!(current["progress"]["done"], 4);
+        hub.library.lock().select(&root, "amber")?;
+        let other = snapshot(&hub);
+        assert!(other["progress"].is_null() && other["busy"] == false && other["blocked"] == true);
+        assert_eq!(other["operation"]["project_id"], LEGACY_PROJECT);
+        assert_eq!(other["operation"]["progress"]["sequence"], 1);
+        hub.work.lock().connecting(&job);
+        hub.view
+            .send_modify(|v| v.state = Activity::Playing { started: 123 });
+        *hub.handoff.lock() = true;
+        assert_eq!(hub.active_project(), LEGACY_PROJECT);
+        assert!(hub.can_switch_account().is_err());
+        assert_eq!(snapshot(&hub)["activity"], "launcher");
+        assert_eq!(snapshot(&hub)["connect"], false);
+        hub.library.lock().select(&root, LEGACY_PROJECT)?;
+        assert_eq!(snapshot(&hub)["activity"]["playing"]["started"], 123);
+        assert_eq!(snapshot(&hub)["connect"], true);
+        hub.work.lock().finish(&job);
+        assert!(hub.can_switch_account().is_ok());
+        assert_eq!(snapshot(&hub)["blocked"], false);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn player_overview_only_exposes_ui_fields_and_expires_permissions() {

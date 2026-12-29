@@ -715,6 +715,7 @@ impl Activation {
         );
         notify(progress("activate", 0, 1));
         check(&cancel)?;
+        notify(progress("commit", 0, 0));
         layout.commit(&old, &next, staged, &cancel, None)?;
         db.record(&m.channel, m.generation)?;
         objects::clear_pin(&layout.base)?;

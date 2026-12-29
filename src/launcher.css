@@ -26,7 +26,10 @@
 #rail .ib{border-radius:8px;position:relative;color:#a0aec3}
 #rail .ib:hover{background:#ffffff10;color:white}
 #rail.transferring [data-action=downloads]:after{content:"";position:absolute;right:4px;top:3px;width:7px;height:7px;background:var(--ice);border-radius:50%}
-.project-list{display:grid;justify-items:center;gap:17px;width:100%}
+.project-list{display:grid;justify-items:center;gap:17px;width:100%;min-height:0;overflow:auto;scrollbar-width:none;padding-bottom:6px}
+.project-list button{scroll-margin:10px}
+#rail>.ib,#rail>.brand{flex-shrink:0}
+.header-settings{color:#b1bfd4;flex:none}
 .project-list:before{content:"";width:48%;height:1px;background:var(--line);margin-bottom:4px}
 .project-icon{width:57%;aspect-ratio:1;position:relative;border-radius:12px}
 .cover{position:absolute;inset:0;background-size:cover;background-position:center;border-radius:inherit}
@@ -40,6 +43,9 @@
 .project-icon[aria-pressed=true] .cover{outline:2px solid var(--ice);outline-offset:3px}
 .grailwar .cover{background-image:url(/riverside.png)}
 .enua .cover{background-image:url(/skylands.png)}
+.standard .cover{display:grid;place-items:center;background:linear-gradient(145deg,#2c4f76,#0e1a31);font:700 clamp(16px,1.9vw,34px)/1 var(--display);color:#c1e6ff;background-size:cover}
+.project-card.standard .cover{font-size:52px;padding-bottom:15%}
+.cover[data-art]:not([data-art=""])[style*="url"]{background-size:cover;background-position:center}
 .project-icon.grailwar .cover{background-size:308%;background-position:86% 16%}
 .project-icon.enua .cover{background-size:340%;background-position:83% 75%}
 #header{position:relative;z-index:2}
@@ -91,6 +97,7 @@ main{position:relative;isolation:isolate;overflow:hidden;display:flex;align-item
 .launch:active{transform:none}
 .launch:disabled{opacity:1;color:#93a5c1;background:#29364d;box-shadow:none}
 .launch.sign-in,.launch.secondary,#preview .launch{font:700 clamp(16px,1.48vw,23px)/1.1 Onest,sans-serif;letter-spacing:0;text-transform:none}
+.launch.setup{font-size:clamp(14px,1.35vw,22px);letter-spacing:.015em}
 .sign-in svg{width:1.45em;height:1.45em}
 .launch.secondary{background:#d1def2}
 .service{width:var(--button);height:var(--button);border-radius:6px;color:#e5efff;border:1px solid #d5e6ff47;background:#142039bb}
@@ -100,10 +107,18 @@ main{position:relative;isolation:isolate;overflow:hidden;display:flex;align-item
 #play-state .link:hover{color:var(--ice)}
 #play-state .icon{color:var(--ice)}
 #server .ellipsis{max-width:100%}
-[data-project=enua] #scene{background-image:url(/skylands.png);background-position:60% 48%}
-[data-project=enua] #scene:after{background:linear-gradient(90deg,#071127d9,#0915318c 32%,transparent 68%)}
+[data-cover=enua] #scene{background-image:url(/skylands.png);background-position:60% 48%}
+[data-cover=enua] #scene:after{background:linear-gradient(90deg,#071127d9,#0915318c 32%,transparent 68%)}
+[data-cover=standard] #scene{background-position:center}
+[data-cover=standard] #scene:after{background:linear-gradient(90deg,#071325f2,#0919319e 39%,#0b1c371f 80%)}
 #next-title{width:80%;color:#eaf3ff;margin:14px 0 30px}
 #next-title svg{display:block;width:100%}
+.text-title,.project-card b{display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}
+.text-title{font:800 clamp(29px,min(3.2vw,5.4vh),60px)/1.16 var(--display);letter-spacing:-.03em}
+#next-title.text-title{width:100%}
+#preview .game-label,#hero .game-label{overflow-wrap:anywhere}
+#preview p{overflow-wrap:anywhere}
+#return-game{max-width:48vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
 .soon{color:var(--ice);font-size:18px}
 #preview p{font-size:16px;max-width:25em;color:white;margin:10px 0 26px}
 .library-list{display:grid;grid-template-columns:1fr 1fr;gap:16px}
@@ -111,7 +126,9 @@ main{position:relative;isolation:isolate;overflow:hidden;display:flex;align-item
 .project-card .cover{z-index:-1;transition:transform .26s;background-position:75% 30%}
 .project-card:hover .cover{transform:scale(1.04)}
 .project-card .cover:after{position:absolute;inset:0;content:"";background:linear-gradient(transparent 25%,#070d1afc)}
-.project-card b{display:block;color:white;font:600 19px var(--display);margin-bottom:7px}
+.project-card b{color:white;font:600 19px var(--display);margin-bottom:7px}
+.project-card>span:nth-child(2){min-width:0;overflow-wrap:anywhere}
+.project-card>.icon{flex-shrink:0}
 .project-card:hover{border-color:var(--ice)}
 .empty-downloads{display:grid;justify-items:center;gap:15px;color:var(--muted);padding:35px}
 #download-details .meter{margin:14px 0}

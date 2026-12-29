@@ -84,6 +84,14 @@ pub fn version(root: &Path, id: &str) -> Result<Option<(u64, String)>> {
         .is_ok_and(|m| m.is_file() && !link(&m))
         .then_some((active.generation, active.channel)))
 }
+pub fn resumable(root: &Path, id: &str) -> Result<bool> {
+    let Some(dir) = base(root, id)? else {
+        return Ok(false);
+    };
+    let mut pinned = std::collections::BTreeSet::new();
+    crate::objects::retain_pins(&dir, &mut pinned)?;
+    Ok(!pinned.is_empty())
+}
 
 pub(crate) fn installed(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();

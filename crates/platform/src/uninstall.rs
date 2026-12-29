@@ -188,6 +188,36 @@ fn clear_cache(root: &Path) -> Result<()> {
     named_files(&root.join("releases"), |n| {
         n.strip_suffix(".json").is_some_and(is_hash)
     })?;
+    named_files(&root.join("artwork"), |n| {
+        n.strip_suffix(".webp").is_some_and(is_hash)
+    })?;
+    let projects = root.join("projects");
+    if managed_dir(&projects)? {
+        for item in fs::read_dir(&projects)? {
+            let item = item?;
+            if !item.file_type()?.is_dir()
+                || !item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::projects::valid_project)
+                || !managed_dir(&item.path())?
+            {
+                continue;
+            }
+            let dir = item.path();
+            named_files(&dir.join("catalogs"), |n| {
+                n.strip_suffix(".json").is_some_and(is_hash)
+            })?;
+            for name in ["settings.json", "join-times.json"] {
+                remove_owned(&dir.join(name))?;
+            }
+            if managed_dir(&dir.join("installations"))? {
+                empty(&dir.join("installations"))?;
+            }
+            empty(&dir)?;
+        }
+        empty(&projects)?;
+    }
     for file in [
         "settings.json",
         "join-times.json",

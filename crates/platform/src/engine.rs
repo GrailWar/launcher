@@ -164,6 +164,7 @@ pub(crate) fn attach_under(
     ensure!(!running()?, "Игра уже запущена.");
     check(cancel)?;
     lease.validate(&game.directory)?;
+    notify(crate::download::progress("commit", 0, 0));
     target.commit(&old, &next, Some(tx), cancel, Some(game))?;
     target.tidy()
 }

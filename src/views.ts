@@ -1,4 +1,6 @@
 import { $,action,esc,ib,icon,hide,integer,size,show } from './ui'
+import {supports,type Project} from './project'
+import type {Operation,Outcome} from './downloads'
 
 export type Settings={
   server:string,display:'default'|'windowed'|'fullscreen',auto_update:boolean,prelaunch:boolean,minimize:boolean,discord:boolean,interval_secs:number,consent:boolean,cache_mib:number,
@@ -6,16 +8,17 @@ export type Settings={
 }
 export type Server={id:string,session_title?:string,state:string,age:number,players:number|null,capacity:number|null,release:string|null,play?:{kind:'participant'|'admin'|'gm',event:number,title?:string}|null}
 type Post={kind:string,title:string,slug:string}
-export type Progress={phase:string,done:number,total:number,bytes_per_sec:number,remaining:number,eta_secs:number|null}
+export type Progress={project_id:string,operation_id:string,sequence:number,phase:string,done:number,total:number,bytes_per_sec:number,remaining:number,eta_secs:number|null}
 type Config={news:Post[],servers:Server[],discord:{interval_secs:number},maintenance:boolean,updater:boolean}
-export type Overview={config:Config|null,problem:string|null,recovery:'idle'|'restoring'|'failed',discord:string,activity:'launcher'|'updating'|'connecting'|{playing:{started:number}},label:string,settings:Settings,busy:boolean,version:string,progress:Progress|null,menu:boolean,connect:boolean,mapStage:'loading'|'ready'|'entering'|null}
+export type Overview={project_id:string,projects:Project[],operation:Operation|null,outcome?:Outcome|null,blocked?:boolean,
+  config:Config|null,problem:string|null,recovery:'idle'|'restoring'|'failed',discord:string,activity:'launcher'|'updating'|'connecting'|{playing:{started:number}},label:string,settings:Settings,busy:boolean,version:string,progress:Progress|null,menu:boolean,connect:boolean,mapStage:'loading'|'ready'|'entering'|null}
 type Game={branch:string,build:string}
-export type Health={game:boolean,installed:boolean,problem:string|null,updater:boolean}
+export type Health={game:boolean,installed:boolean,problem:string|null,updater:boolean,code?:string|null,release?:string|null,resumable?:boolean}
 type JoinTimes={normal:number|null,menu:number|null,map:number|null,preparation:number|null}
 export type Info={joins?:JoinTimes,game:Game|null,installed:[number,string]|null,problem:string|null,game_running:boolean|null,free:number|null,
   release_keys:number,package_keys:number,updater:boolean,cache?:number,timings:[string,number][],gpu_error:string|null,vulkan:{name:string,api:string,driver:string,supported:boolean,missing:string[]}[]|null}
 export const discord:Record<string,string>={unconfigured:'Ожидает настройки проекта',disabled:'Отключено',connected:'Подключено',rejected:'Discord отклонил запрос',searching:'Поиск приложения'}
-export const phases:Record<string,string>={prepare:'Проверяем обновления',restore:'Восстанавливаем файлы',prelaunch:'Запускаем игру через Steam',launcher:'Обновляем лаунчер',verify:'Проверяем файлы',download:'Загружаем ресурсы',install:'Устанавливаем ресурсы',inspect:'Проверяем ресурсы',activate:'Подготавливаем игру',ready:'Файлы готовы'}
+export const phases:Record<string,string>={prepare:'Проверяем обновления',restore:'Восстанавливаем файлы',prelaunch:'Запускаем игру через Steam',launcher:'Обновляем лаунчер',verify:'Проверяем файлы',download:'Загружаем ресурсы',install:'Устанавливаем ресурсы',inspect:'Проверяем ресурсы',activate:'Подготавливаем игру',commit:'Сохраняем изменения',ready:'Файлы готовы'}
 const states:Record<string,string>={OFFLINE:'Не в сети',LOBBY:'Лобби',GM_GAME:'В игре',MAINTENANCE:'Технические работы'}
 export const isOnline=(s:Server)=>s.age<60&&(s.state==='LOBBY'||s.state==='GM_GAME')
 export const canJoin=(s:Server)=>isOnline(s)&&!!s.play&&(
@@ -53,7 +56,7 @@ export function serverList(o:Overview){
   if(items.length<=1){hide();return}
   const warning=o.problem?`<p class="problem">Проверьте подключение.</p>`:''
   show('Выбор сессии',`${warning}
-    ${items.map((s,i)=>`<button class="server-item" data-action="select" data-server="${esc(s.id)}" ${o.busy?'disabled':''}>
+    ${items.map((s,i)=>`<button class="server-item" data-action="select" data-server="${esc(s.id)}" ${o.busy||o.blocked||o.menu?'disabled':''}>
       <i class="led online"></i><div class="fill"><b>${esc(gameName(s))}</b><span>${esc(playInfo(s))}${standby(s)?' · № '+(i+1):''}</span></div>
       ${counts(s)}${selected(o)?.id===s.id?icon('check'):''}</button>`).join('')}
     <div class="row end wrap">${action('page/status','Статус проекта','external','link')}${action('reload','Обновить','refresh','lite')}</div>`,'servers')
@@ -81,7 +84,7 @@ export function preferences(o:Overview,tab='general',staff=false,preview=false){
     <div data-pane="general">
  <label class="pref"><b>Режим экрана</b><select name="display"><option value="default">Как в игре</option><option value="windowed" ${s.display==='windowed'?'selected':''}>В окне</option><option value="fullscreen" ${s.display==='fullscreen'?'selected':''}>Полный экран</option></select></label>
       ${toggle('auto_update',s.auto_update,'Автообновление','Готовить игровые файлы к запуску при входе и выходе обновлений.')}
-      ${toggle('prelaunch',s.prelaunch,'Быстрый вход','При наличии места на игре запускать GMod до меню после автообновления. Workshop пропускается только на этот запуск. Вход на сервер по кнопке.')}
+      ${supports(o,'preload')?toggle('prelaunch',s.prelaunch,'Быстрый вход','При наличии места на игре запускать GMod до меню после автообновления. Workshop пропускается только на этот запуск. Вход на сервер по кнопке.'):''}
       ${toggle('minimize',s.minimize,'Сворачивать после входа','Лаунчер поддерживает игровую сессию в фоне.')}
       <div class="pref">${desc('Папка Steam','Определяется по реестру Windows или указывается вручную.')}<div class="row">${action('choose','Выбрать','folder','lite')}${ib('reset-steam','Вернуть автоопределение','refresh')}</div></div>
     </div>
@@ -191,7 +194,7 @@ function joinStats(t?:JoinTimes){
 }
 export function diagnostics(o:Overview,d:Info){
   const g=d.game
-  const disabled=o.busy?'disabled':''
+  const disabled=o.busy||o.blocked||o.recovery==='restoring'?'disabled':''
   const installed=d.installed
   show('Диагностика',`<div class="stats">
     ${stat('GrailWar Launcher',o.version)}
@@ -215,6 +218,7 @@ export function diagnostics(o:Overview,d:Info){
       ${action('restore','Восстановить игру','refresh','lite',disabled)}
       ${action('steam','Проверить через Steam','steam','lite',disabled)}
       ${action('upgrade','Обновить лаунчер','download','lite',disabled)}
+      ${installed?action('remove','Удалить файлы проекта','trash','lite',disabled|| (o.menu||o.recovery!=='idle'?'disabled':'')):''}
       ${action('report','Сообщить об ошибке','pulse','lite')}
     </div><div class="row end">${action('settings','Настройки','settings','link')}${action('diagnostics','Повторить проверку','refresh','lite')}</div>`,'diagnostics')
 }
