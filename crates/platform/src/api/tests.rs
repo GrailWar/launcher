@@ -134,6 +134,7 @@ async fn metadata_bounds_wire_output_and_window() -> Result<()> {
     let packed = zstd::stream::encode_all(plain.as_slice(), 1)?;
     let n = plain.len();
     assert_eq!(read(fields, &packed, n).await?, plain);
+    assert!(read(fields, &[], n).await.is_err());
     assert!(read(fields, &packed, n - 1).await.is_err());
     assert!(read(fields, &packed[..packed.len() - 1], n).await.is_err());
     let tiny = zstd::stream::encode_all(&b"x"[..], 1)?;
@@ -153,9 +154,24 @@ async fn metadata_bounds_wire_output_and_window() -> Result<()> {
     }
     let mut more = packed.clone();
     more.extend_from_slice(&tiny);
+    assert_eq!(read(fields, &more, n + 1).await?, vec![b'x'; n + 1]);
     assert!(read(fields, &more, n).await.is_err());
     more.truncate(packed.len() + 1);
     assert!(read(fields, &more, n).await.is_err());
+    // End a frame exactly on a full output buffer, then force a block
+    // boundary inside the buffer and split the checksum across HTTP chunks.
+    let size = 128 << 10;
+    for len in [size, size * 2, size * 2 + 1] {
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1)?;
+        encoder.include_checksum(true)?;
+        encoder.write_all(&plain[..13])?;
+        encoder.flush()?;
+        encoder.write_all(&plain[13..len])?;
+        let mut data = encoder.finish()?;
+        assert_eq!(read(fields, &data, len).await?, plain[..len]);
+        *data.last_mut().unwrap() ^= 1;
+        assert!(read(fields, &data, len).await.is_err());
+    }
     Ok(())
 }
 
@@ -181,6 +197,19 @@ async fn signed_manifest_over_zstd() -> Result<()> {
     let (response, served) = tokio::join!(request(), site.reply(path, None, 200, None, raw));
     served?;
     assert_eq!(response?.unwrap().1.generation, 1);
+    // An encoded error or a broken proxy body must preserve the status.
+    for code in [401, 403, 409, 429] {
+        let headers = "Content-Encoding: zstd\r\nRetry-After: 12\r\n";
+        let (response, served) =
+            tokio::join!(request(), site.serve(path, None, code, headers, b"broken"));
+        served?;
+        let err = response.unwrap_err();
+        assert_eq!(http_status(&err), Some(code));
+        assert_eq!(
+            retry_after(&err),
+            (code == 429).then_some(Duration::from_secs(12))
+        );
+    }
     Ok(())
 }
 
@@ -318,7 +347,7 @@ async fn installed_manifest_still_requires_authorization() -> Result<()> {
     fs::write(&file, b"broken")?;
     let (response, served) = tokio::join!(request(), async {
         site.reply(path, Some(&tag), 304, Some(&tag), &[]).await?;
-        site.reply(path, None, 200, Some(&tag), raw).await
+        site.compressed(path, raw).await
     });
     served?;
     assert_eq!(response?.unwrap().1.generation, 1);
