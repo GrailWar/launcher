@@ -32,10 +32,7 @@ pub enum AccountAction {
 }
 
 fn valid_id(id: &str) -> bool {
-    id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::catalog::hex_id(id, 32)
 }
 
 fn providers_valid(providers: &[Provider], current: Provider) -> bool {

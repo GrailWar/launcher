@@ -165,13 +165,13 @@ impl GameSession<'_> {
         };
         self.presence.send_modify(|p| p.state = State::Launcher);
         let _ = tokio::fs::remove_file(self.root.join(TICKET)).await;
-        let _ = self.api.end(&id).await;
+        let _ = self.api.end_project(self.installed.project(), &id).await;
         result
     }
     #[cfg(windows)]
     async fn bridge(
         &self,
-        launch: Launch,
+        mut launch: Launch,
         addresses: Vec<std::net::SocketAddr>,
         stage: Option<&MapLoad>,
         menu: Option<&Menu>,
@@ -181,10 +181,10 @@ impl GameSession<'_> {
         let ticket = Ticket {
             modules: self.installed.selection.modules.clone(),
             preload_map: stage.is_some(),
-            id: launch.id,
-            ticket: launch.ticket,
+            id: std::mem::take(&mut launch.id),
+            ticket: std::mem::take(&mut launch.ticket),
             expires: launch.expires,
-            keys: launch.keys.unwrap_or_default(),
+            keys: launch.keys.take().unwrap_or_default(),
             channel: self.server.channel.clone(),
             server: self.server.id.clone(),
             generation: self.installed.manifest.generation,
@@ -206,7 +206,10 @@ impl GameSession<'_> {
             timeout(Duration::from_secs(52), async {
                 let mut delay = Duration::from_millis(300);
                 loop {
-                    let h = self.api.heartbeat(&ticket.id).await?;
+                    let h = self
+                        .api
+                        .project_heartbeat(self.installed.project(), &ticket.id)
+                        .await?;
                     if h.ready {
                         break;
                     }
@@ -282,7 +285,7 @@ impl GameSession<'_> {
                     }
                 }
                 _=tokio::time::sleep_until(next)=>{
-                    match self.api.heartbeat(&id).await {
+                    match self.api.project_heartbeat(self.installed.project(), &id).await {
                         Ok(h)=>{
                             ensure!(h.expires>now(),"Сессия истекла.");
                             seen=Instant::now();
@@ -291,7 +294,7 @@ impl GameSession<'_> {
                             next=Instant::now()+Duration::from_secs(if state.world && h.admitted==0{3}else{20});
                         }
                         Err(e)=>{
-                            if seen.elapsed()>Duration::from_secs(65){return Err(e).context("Не удалось продлить допуск.")}
+                            if !crate::api::network_error(&e) || seen.elapsed()>Duration::from_secs(65){return Err(e).context("Не удалось продлить допуск.")}
                             next=Instant::now()+Duration::from_secs(7);
                         }
                     }

@@ -76,6 +76,9 @@ impl Selection {
             body["modules"] = serde_json::json!(ids);
             body["build"] = build.into();
         }
+        if self.project_id != LEGACY_PROJECT {
+            body["build_id"] = serde_json::json!(self.build_id);
+        }
         body
     }
 }
@@ -558,7 +561,6 @@ impl Update<'_> {
                 self.api.post("content")
             } else {
                 body["server"] = serde_json::json!(self.server.id);
-                body["build_id"] = serde_json::json!(selection.build_id);
                 self.api.v2(
                     reqwest::Method::POST,
                     &format!("projects/{project}/content"),

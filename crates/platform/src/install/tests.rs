@@ -652,6 +652,19 @@ fn legacy_and_modular_requests_match_the_signed_release() -> Result<()> {
             Api::gate_request(&server, "fixture", &installed, "42")?,
             gate
         );
+        let mut installed = installed;
+        if has_modules {
+            installed.selection.project_id = "snow".into();
+            installed.selection.build_id = digest("snow release");
+            let request = Api::gate_request(&server, "fixture", &installed, "42")?;
+            assert_eq!(request["build_id"], installed.build_id());
+            assert_eq!(request["adapter_id"], "gmod");
+            assert_eq!(request["adapter_version"], 1);
+            assert_eq!(request["manifest"], hash);
+            let mut outdated = server.clone();
+            outdated.generation += 1;
+            assert!(Api::gate_request(&outdated, "fixture", &installed, "42").is_err());
+        }
         fs::write(
             releases.join(format!("{}.json", installed.envelope_id)),
             serde_json::to_vec(envelope)?,

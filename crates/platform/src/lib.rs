@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod download;
 pub mod engine;
 mod gmod;
+mod grants;
 pub mod graphics;
 pub mod identity;
 pub mod install;

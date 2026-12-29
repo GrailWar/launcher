@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub const LEGACY_PROJECT: &str = "grailwar";
+pub(crate) const GMOD_ADAPTER_VERSION: u32 = 1;
 pub const CONTENT: &str = "https://github.com/GrailWar/content/releases/download/";
 pub const ASSIGNMENT_DOMAIN: &[u8] = b"grailwar/assignment/v2\0";
 pub const MAX_ASSIGNMENT: usize = 1 << 20;
@@ -15,7 +16,7 @@ pub const MAX_ASSIGNMENT: usize = 1 << 20;
 pub fn channel_valid(s: &str) -> bool {
     matches!(s, "testing" | "development" | "production")
 }
-fn hex_id(id: &str, len: usize) -> bool {
+pub(crate) fn hex_id(id: &str, len: usize) -> bool {
     id.len() == len
         && id
             .bytes()
@@ -126,7 +127,7 @@ pub fn gmod_build_id(
         schema: 2,
         project_id: project,
         adapter_id: "gmod",
-        adapter_version: 1,
+        adapter_version: GMOD_ADAPTER_VERSION,
         min_launcher: minimum,
         constraints,
         catalog_ids: ids,
@@ -148,7 +149,7 @@ impl Assignment {
         ensure!(
             a.schema == 2
                 && a.adapter_id == "gmod"
-                && a.adapter_version == 1
+                && a.adapter_version == GMOD_ADAPTER_VERSION
                 && a.project_id == project
                 && valid_id(project)
                 && a.channel == channel

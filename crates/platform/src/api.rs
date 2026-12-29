@@ -1,6 +1,5 @@
 use crate::catalog::{Assignment, CONTENT, MAX_ASSIGNMENT, VerifiedBuild, channel_valid};
 use crate::identity::{Device, random_id};
-use crate::install::Installed;
 use anyhow::{Context, Result, bail, ensure};
 use gw_session::{Trust, VERSION, seal, unseal};
 use gwp::{Envelope, Manifest, digest};
@@ -754,65 +753,6 @@ impl Api {
             .verify(&keys, channel, 1)
             .context("Проверка подписи манифеста не пройдена.")?;
         Ok(Some((env, m)))
-    }
-    pub async fn begin(
-        &self,
-        server: &Server,
-        device: &str,
-        installed: &Installed,
-        build: &str,
-    ) -> Result<Launch> {
-        ensure!(
-            installed.project() == crate::catalog::LEGACY_PROJECT,
-            "Для этого проекта нужен проектный допуск."
-        );
-        let body = Self::gate_request(server, device, installed, build)?;
-        self.json(self.post("session").json(&body)).await
-    }
-    pub(crate) fn gate_request(
-        server: &Server,
-        device: &str,
-        installed: &Installed,
-        build: &str,
-    ) -> Result<serde_json::Value> {
-        ensure!(
-            server.joinable(),
-            "На выбранном сервере нет подтверждённой игры или назначения."
-        );
-        let event = server
-            .play
-            .as_ref()
-            .context("Нет допуска к серверу.")?
-            .event;
-        let m = &installed.manifest;
-        let mut body = installed.selection.request(m, device, build);
-        body["server"] = json!(server.id);
-        body["event"] = event.into();
-        body["launcher"] = VERSION.into();
-        body["runtime"] = json!(m.runtime);
-        body["build"] = build.into();
-        body["components"] = json!(installed.components);
-        Ok(body)
-    }
-    pub async fn heartbeat(&self, id: &str) -> Result<Heartbeat> {
-        self.json(
-            self.post("heartbeat")
-                .timeout(Duration::from_secs(8))
-                .json(&json!({"id":id})),
-        )
-        .await
-    }
-    pub async fn end(&self, id: &str) -> Result<()> {
-        checked(
-            self.post("end")
-                .json(&json!({"id":id}))
-                .timeout(Duration::from_secs(4))
-                .send()
-                .await?,
-            1024,
-        )
-        .await?;
-        Ok(())
     }
     pub async fn diagnostic(&self, code: &str) -> Result<()> {
         ensure!(self.steam_login(), "Нет доступа к диагностике.");
