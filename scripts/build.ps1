@@ -30,6 +30,10 @@ try {
         & npm.cmd ci --no-audit --no-fund
         Assert-LauncherStep 'npm ci'
     }
+    if (!$SkipTests) {
+        & node "$Root\tests\public-source.mjs"
+        Assert-LauncherStep 'Public source regression tests'
+    }
     $Cli = "$Root\node_modules\@tauri-apps\cli\tauri.js"
     & node "$Root\node_modules\typescript\bin\tsc" --noEmit
     Assert-LauncherStep 'TypeScript'
@@ -57,8 +61,12 @@ try {
     if (!$SkipTests) {
         & cargo test --locked --workspace --all-targets
         Assert-LauncherStep 'Rust tests'
-        & cargo test --locked -p gw-platform install::tests::prepared_menu_recheck -- --ignored --exact
+        & cargo test --locked -p gw-platform install::tests::prepared_menu_recheck -- --include-ignored --exact --color never |
+            Tee-Object -Variable recheck
         Assert-LauncherStep 'Prepared menu and recovery'
+        if (!($recheck -clike 'test result: ok. 1 passed; 0 failed; 0 ignored;*')) {
+            throw 'Prepared menu and recovery test did not run.'
+        }
         & node "$Root\tests\launcher-dom.mjs"
         Assert-LauncherStep 'Launcher UI'
     }

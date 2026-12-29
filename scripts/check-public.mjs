@@ -5,10 +5,20 @@ import {createHash} from 'node:crypto'
 import {dirname, join, relative, sep} from 'node:path'
 import {fileURLToPath} from 'node:url'
 
-const root=realpathSync(join(dirname(fileURLToPath(import.meta.url)), '..'))
+// Vite can be invoked with a root other than the config's own directory.
+const vite=process.argv.length===3&&process.argv[2]==='--vite'
+const root=realpathSync(vite?process.cwd():join(dirname(fileURLToPath(import.meta.url)), '..'))
 const failures=new Set()
 const blocked=path=>failures.add(path)
-const allowed=/^(?:\.github\/workflows\/launcher\.yml|\.gitignore|\.gitattributes|README\.md|LICENSE|Cargo\.(?:lock|toml)|package(?:-lock)?\.json|tsconfig\.json|configs\/(?:client|launcher-updater)\.json|(?:src|src-tauri|public|assets\/discord)\/.+|index\.html|vite\.config\.ts|docs\/[^/]+\.md|crates\/(?:gwp|gwp-ffi|session|platform|presence)\/.+|tests\/(?:launcher-dom\.mjs|ffi\.cpp)|fuzz\/(?:build\.rs|Cargo\.(?:lock|toml)|fuzz_targets\/package\.rs)|scripts\/(?:check-public\.mjs|build\.ps1|test-windows-install\.ps1))$/
+const allowed=/^(?:\.github\/workflows\/launcher\.yml|\.gitignore|\.gitattributes|README\.md|LICENSE|Cargo\.(?:lock|toml)|package(?:-lock)?\.json|tsconfig\.json|configs\/(?:client|launcher-updater)\.json|(?:src|src-tauri|assets\/discord)\/.+|index\.html|vite\.config\.ts|docs\/[^/]+\.md|crates\/(?:gwp|gwp-ffi|session|platform|presence)\/.+|tests\/(?:launcher-dom\.mjs|public-source\.mjs|ffi\.cpp)|fuzz\/(?:build\.rs|Cargo\.(?:lock|toml)|fuzz_targets\/package\.rs)|scripts\/(?:check-public\.mjs|build\.ps1|test-windows-install\.ps1))$/
+// Vite copies the entire public directory, including untracked files.
+const artwork=/^public\/(?:[a-z0-9_-]+\.png|fonts\/(?:[a-z0-9-]+\.woff2|(?:Onest|Unbounded)-OFL\.txt))$/
+const publicJSON=new Set([
+  'package.json','package-lock.json','tsconfig.json','configs/client.json','configs/launcher-updater.json',
+  'src-tauri/tauri.conf.json','src-tauri/capabilities/default.json',
+  'crates/gwp/vectors/v1/protected.envelope.json','crates/gwp/vectors/v1/protected.index.json',
+  'crates/gwp/vectors/v1/raw.envelope.json','crates/gwp/vectors/v1/raw.index.json'
+])
 const generated=/^(?:\.git|\.tools|node_modules|target|out|dist|src-tauri\/gen|fuzz\/(?:target|artifacts|corpus))(?:\/|$)/
 const allowedFile=/\.(rs|lock|toml|cpp|h|ts|mjs|html|css|json|woff2|png|ico|txt|nsh|md|ps1|yml|pub|expected|gwp)$/i
 const privateMaterial=/-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{25,}|gh[pousr]_[A-Za-z0-9_]{28,}|(?:GW_BUILDER_TOKEN|TAURI_SIGNING_PRIVATE_KEY)\s*=\s*['"]?[A-Za-z0-9+/=_-]{22,}|"signing_seed"\s*:\s*"[a-fA-F0-9]{64}"|discord(?:app)?\.com\/api\/webhooks\/\d{10,}\//
@@ -33,7 +43,8 @@ function publicConfiguration(body) {
   return key.length===42 && key.toString('base64')===lines[1] && key.subarray(0,2).equals(Buffer.from('Ed'))
 }
 function verify(name,read) {
-  if(!allowed.test(name)||generated.test(name)||(!allowedFile.test(name)&&!['.gitattributes','.gitignore','LICENSE'].includes(name))
+  if(!(allowed.test(name)||artwork.test(name))||generated.test(name)||(!allowedFile.test(name)&&!['.gitattributes','.gitignore','LICENSE'].includes(name))
+      ||(/\.json$/i.test(name)&&!publicJSON.has(name))
       ||name.split('/').some(s=>['..','server','web-main','content','dev','publisher','grailwar-main','gamemode','runtime','client-runtime'].includes(s.toLowerCase()))
       ||(/\.(pub|gwp|expected)$/i.test(name)&&!name.startsWith('crates/gwp/vectors/v1/'))
       ||/(^|\/)web2-policy[.-]/i.test(name)
@@ -66,7 +77,7 @@ function walk(dir) {
   }
 }
 walk(root)
-if(process.argv.length>2){
+if(!vite&&process.argv.length>2){
   try {
     const file=process.argv[2], st=lstatSync(file)
     if(process.argv.length!==3||!st.isFile()||st.size>65536||!publicConfiguration(readFileSync(file,'utf8')))blocked('public build configuration')
