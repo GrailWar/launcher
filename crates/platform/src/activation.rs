@@ -53,6 +53,7 @@ pub struct Layout {
     pub game: PathBuf,
     pub base: PathBuf,
     pub root: PathBuf,
+    project: Option<String>,
 }
 pub(crate) fn directory(parent: &Path, child: &str) -> Result<PathBuf> {
     let dir = parent.join(child);
@@ -202,9 +203,16 @@ impl Layout {
             game: game.into(),
             root: root.into(),
             base,
+            project: None,
         })
     }
     pub fn new(game: &Path, root: &Path) -> Result<Self> {
+        Self::open(game, root, None)
+    }
+    pub(crate) fn for_profile(game: &Path, root: &Path, id: &str) -> Result<Self> {
+        Self::open(game, root, Some(id.to_owned()))
+    }
+    fn open(game: &Path, root: &Path, project: Option<String>) -> Result<Self> {
         ensure!(
             !link(&game.symlink_metadata()?) && !link(&root.symlink_metadata()?),
             "unsafe root"
@@ -222,6 +230,7 @@ impl Layout {
             game: game.into(),
             base,
             root: root.into(),
+            project,
         };
         v.recover()?;
         Ok(v)
@@ -232,6 +241,39 @@ impl Layout {
     pub fn objects(&self) -> PathBuf {
         self.root.join("objects")
     }
+    pub(crate) fn is_profile(&self) -> bool {
+        self.project.is_some() || self.game == self.root.join("profile/garrysmod")
+    }
+    pub(crate) fn metadata_root(&self) -> &Path {
+        if self
+            .project
+            .as_deref()
+            .is_some_and(|id| id != crate::catalog::LEGACY_PROJECT)
+        {
+            &self.game
+        } else {
+            &self.root
+        }
+    }
+    pub(crate) fn validate_storage(&self) -> Result<()> {
+        if let Some(id) = &self.project {
+            crate::projects::validate_profile(&self.root, id, &self.game)?;
+        }
+        for path in [
+            &self.root,
+            &self.game,
+            &self.base,
+            &self.game.join("garrysmod"),
+            &self.game.join("garrysmod/addons"),
+            &self.objects(),
+            &self.root.join("releases"),
+            &self.base.join("stock"),
+            &self.base.join("transactions"),
+        ] {
+            ensure!(existing_dir(path)?, "Изменился каталог клиента.");
+        }
+        Ok(())
+    }
     pub fn current(&self) -> Result<Active> {
         Active::read(&self.base.join("active.json"))
     }
@@ -239,6 +281,7 @@ impl Layout {
     /// all failures, including cancellation, discard only this staging tree.
     fn transaction(&self, id: &str) -> Result<TempDir> {
         ensure!(is_hash(id), "invalid transaction");
+        self.validate_storage()?;
         let parent = self.base.join("transactions");
         ensure!(existing_dir(&parent)?, "unsafe transaction directory");
         Ok(tempfile::Builder::new()
@@ -293,6 +336,7 @@ impl Layout {
         );
         let tx: Intent = serde_json::from_slice(&fs::read(&pending)?)?;
         ensure!(is_hash(&tx.id), "invalid transaction");
+        self.validate_storage()?;
         if self.current()?.transaction != tx.id {
             let dir = self.base.join("transactions").join(&tx.id);
             ensure!(existing_dir(&dir)?, "Отсутствует каталог восстановления.");
@@ -391,8 +435,27 @@ impl Layout {
                     fs::rename(saved, live)?;
                 }
             }
+        } else {
+            self.retain_previous(&tx.id)?;
         }
         fs::remove_file(pending)?;
+        Ok(())
+    }
+    // Install the rollback reference only after active.json was committed.
+    // Recovery can safely repeat this step after a process exit.
+    fn retain_previous(&self, transaction: &str) -> Result<()> {
+        if self.is_profile() {
+            let dir = self.base.join("transactions").join(transaction);
+            if existing_dir(&dir)? {
+                let previous = Active::read(&dir.join("previous.json"))?;
+                if !previous.manifest.is_empty() {
+                    atomic(
+                        &self.base.join("previous.json"),
+                        &serde_json::to_vec(&previous)?,
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
     fn component_ops(
@@ -554,6 +617,7 @@ impl Layout {
         game: Option<&Game>,
     ) -> Result<()> {
         check(cancel)?;
+        self.validate_storage()?;
         next.validate()?;
         ensure!(
             old.transaction != next.transaction && self.current()?.transaction == old.transaction,
@@ -592,6 +656,9 @@ impl Layout {
         }
         let journal = serde_json::to_vec(&tx)?;
         let state = serde_json::to_vec(next)?;
+        if self.is_profile() && !old.manifest.is_empty() && old.manifest != next.manifest {
+            atomic(&dir.join("previous.json"), &serde_json::to_vec(old)?)?;
+        }
         ensure!(
             journal.len() <= MAX_JOURNAL && state.len() <= MAX_STATE,
             "Слишком много файлов для установки."
@@ -602,6 +669,7 @@ impl Layout {
         }
         ensure!(!crate::steam::running()?, "Игра уже запущена.");
         check(cancel)?;
+        self.validate_storage()?;
         atomic(&pending, &journal)?;
         // From here on only commit or recovery may remove the transaction.
         let _ = staging.keep();
@@ -639,12 +707,14 @@ impl Layout {
             self.recover()?;
             bail!("Установка отменена. Предыдущая версия восстановлена. {e}")
         }
+        self.retain_previous(&tx.id)?;
         fs::remove_file(pending)?;
         Ok(())
     }
     // Only discard staging trees with generated IDs after a successful commit. Stock originals and
     // recovered user modifications are never included in cache reclamation.
     pub fn tidy(&self) -> Result<()> {
+        self.validate_storage()?;
         ensure!(
             !self.base.join("pending.json").try_exists()?,
             "pending transaction"

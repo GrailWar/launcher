@@ -1,7 +1,7 @@
 //! Permanent files live in LocalAppData. Steam resolves binary paths relative
 //! to its own installation, so only a running session borrows those paths.
 use crate::{
-    activation::{Active, Layout, copy_checked_with, directory},
+    activation::{Active, copy_checked_with},
     download::Reporter,
     identity::random_id,
     install::{FileProgress, Installed, check, exclusive, installed_release, verified_file},
@@ -14,28 +14,19 @@ use gwp::safe_join;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) fn profile(root: &Path) -> Result<Layout> {
-    let path = directory(&directory(root, "profile")?, "garrysmod")?;
-    Layout::new(&path, root)
+#[cfg(test)]
+pub(crate) fn profile(root: &Path) -> Result<crate::activation::Layout> {
+    crate::projects::profile(root, crate::catalog::LEGACY_PROJECT)
 }
 pub fn restore(root: &Path, trust: &Trust) -> Result<()> {
     let _guard = exclusive(root)?;
     ensure!(!running()?, "Дождитесь закрытия игры.");
     uninstall::remove_game_files(root, trust)?;
-    if root
-        .join("profile/garrysmod/.grailwar-platform/pending.json")
-        .try_exists()?
-    {
-        profile(root)?.tidy()?;
-    }
-    Ok(())
+    crate::projects::recover(root)
 }
 pub fn needs_recovery(root: &Path) -> bool {
     root.join(uninstall::RECEIPT).try_exists().unwrap_or(true)
-        || root
-            .join("profile/garrysmod/.grailwar-platform/pending.json")
-            .try_exists()
-            .unwrap_or(true)
+        || !crate::projects::pending(root).is_ok_and(|p| p.is_empty())
 }
 /// Use the same write-ahead journal for initial attach, repair and recovery.
 pub fn attach(root: &Path, game: &Game, installed: &Installed, trust: &Trust) -> Result<()> {
@@ -63,7 +54,7 @@ pub fn attach_with(
     ensure!(!running()?, "Игра уже запущена.");
     uninstall::remove_game_files(root, trust)?;
     game.recheck()?;
-    let src = profile(root)?;
+    let src = crate::projects::profile(root, installed.project())?;
     let saved = src.current()?;
     ensure!(
         saved.manifest == installed.envelope_id

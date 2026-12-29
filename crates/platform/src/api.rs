@@ -44,7 +44,7 @@ impl ProjectCard {
         let label = |s: &str| {
             !s.trim().is_empty() && s.chars().count() <= 96 && !s.chars().any(char::is_control)
         };
-        gwp::valid_id(&self.project_id)
+        crate::projects::valid_project(&self.project_id)
             && gwp::valid_id(&self.game_id)
             && gwp::valid_id(&self.adapter_id)
             && label(&self.name)
@@ -378,7 +378,9 @@ impl Api {
         }
     }
     pub async fn projects(&self, previous: &ProjectDirectory) -> Result<ProjectDirectory> {
-        let mut r = self.v2(reqwest::Method::GET, "projects");
+        let mut r = self
+            .v2(reqwest::Method::GET, "projects")
+            .timeout(Duration::from_secs(8));
         let account = self.account_key();
         let conditional = previous.account == account && !previous.etag.is_empty();
         if conditional {
@@ -421,7 +423,7 @@ impl Api {
         })
     }
     pub async fn project_servers(&self, id: &str) -> Result<Vec<Server>> {
-        ensure!(gwp::valid_id(id), "Проверьте ID проекта.");
+        ensure!(crate::projects::valid_project(id), "Проверьте ID проекта.");
         let result: ServerList = self
             .json(
                 self.v2(reqwest::Method::GET, &format!("projects/{id}/servers"))
@@ -451,7 +453,9 @@ impl Api {
         body: &impl Serialize,
     ) -> Result<T> {
         ensure!(
-            self.logged_in() && self.scope == "publisher" && gwp::valid_id(project),
+            self.logged_in()
+                && self.scope == "publisher"
+                && crate::projects::valid_project(project),
             "Нет доступа к проекту."
         );
         let resource = match request {
@@ -483,7 +487,7 @@ impl Api {
         ensure!(
             self.logged_in()
                 && self.scope == "launcher"
-                && gwp::valid_id(project)
+                && crate::projects::valid_project(project)
                 && gwp::valid_id(&server.id)
                 && channel_valid(&server.channel)
                 && server.generation > 0,

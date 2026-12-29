@@ -77,6 +77,51 @@ async fn ignored_range_restarts() -> Result<()> {
 }
 
 #[tokio::test]
+async fn resume_rejects_changed_object() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sha = gwp::digest("abcdef");
+    let final_path = dir.path().join(format!("{sha}.gwp"));
+    fs::write(dir.path().join(format!("{sha}.gwp.partial")), b"abc").await?;
+    let server = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let asset = Asset {
+        size: 6,
+        sha256: sha.clone(),
+        urls: vec![format!("http://{}/content", server.local_addr()?)],
+    };
+    let file = final_path.clone();
+    let task = tokio::spawn(async move {
+        for reply in [
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\nxyz",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+        ] {
+            let (mut client, _) = server.accept().await.unwrap();
+            let headers = request_headers(&mut client).await;
+            assert_eq!(headers.contains("range: bytes=3-"), reply.contains("206"));
+            assert!(!file.exists());
+            client.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let d = Downloader::new(
+        dir.path(),
+        Limits::default(),
+        &[],
+        Arc::new(|_| {}),
+        CancellationToken::new(),
+    )?;
+    let mut changed = asset.clone();
+    changed.size += 1;
+    assert!(
+        d.fetch(&[(asset.clone(), "gwp".into()), (changed, "gwp".into())])
+            .await
+            .is_err()
+    );
+    d.fetch(&[(asset, "gwp".into())]).await?;
+    task.await?;
+    assert_eq!(fs::read(final_path).await?, b"abcdef");
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancel_during_request_leaves_partial_for_next_launch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sha = gwp::digest("abcdef");
@@ -117,6 +162,18 @@ async fn cancel_during_request_leaves_partial_for_next_launch() -> Result<()> {
     server.await?;
     assert_eq!(fs::read(complete).await?, b"abcdef");
     assert!(!partial.exists());
+    Ok(())
+}
+#[test]
+fn replaced_partial_cannot_modify_a_linked_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let user = dir.path().join("notes.txt");
+    let partial = dir.path().join("map.gwp.partial");
+    std::fs::write(&user, b"mine")?;
+    std::fs::hard_link(&user, &partial)?;
+    assert!(open_partial(&partial, 0).is_err());
+    assert!(open_partial(&partial, 4).is_err());
+    assert_eq!(std::fs::read(&user)?, b"mine");
     Ok(())
 }
 

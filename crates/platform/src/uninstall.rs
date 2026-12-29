@@ -204,7 +204,7 @@ fn detach(layout: &Layout, trust: &Trust) -> Result<()> {
                     .iter()
                     .any(|pkg| pkg.files.iter().any(|f| pkg.component(f).is_some_and(
                         |mut expected| {
-                            if layout.game == layout.root.join("profile/garrysmod") {
+                            if layout.is_profile() {
                                 expected.original = None;
                             }
                             &expected == file
@@ -369,6 +369,45 @@ pub(crate) fn remove_game_files(root: &Path, trust: &Trust) -> Result<()> {
     remove_owned(&root.join(RECEIPT))?;
     remove_owned(&root.join(TICKET))
 }
+pub(crate) fn purge_profile(layout: &Layout, trust: &Trust, purge: bool) -> Result<()> {
+    ensure!(layout.is_profile(), "Требуется локальная установка.");
+    layout.validate_storage()?;
+    crate::objects::clear_pin(&layout.base)?;
+    detach(layout, trust)?;
+    let dir = &layout.game;
+    if purge && layout.metadata_root() == dir {
+        for name in [
+            "installation.sqlite",
+            "installation.sqlite-wal",
+            "installation.sqlite-shm",
+            "installation.sqlite-journal",
+        ] {
+            remove_owned(&dir.join(name))?;
+        }
+    }
+    for name in [
+        "garrysmod/addons",
+        "garrysmod/lua/bin",
+        "garrysmod/lua",
+        "garrysmod",
+        "bin/win64/locales",
+        "bin/win64",
+        "bin",
+    ] {
+        let mut current = dir.to_path_buf();
+        for part in name.split('/') {
+            current.push(part);
+            if !managed_dir(&current)? {
+                break;
+            }
+        }
+        if current == dir.join(name) {
+            empty(&current)?;
+        }
+    }
+    empty(dir)?;
+    Ok(())
+}
 fn remove(purge: bool) -> Result<i32> {
     let root = gw_session::data_dir()?;
     let Ok(guard) = app_guard(&root) else {
@@ -396,25 +435,12 @@ fn remove(purge: bool) -> Result<i32> {
     }
     remove_owned(&root.join(format!("{scope}.bin")))?;
     if purge {
-        let dir = root.join("profile/garrysmod");
-        if managed_dir(&root.join("profile"))? && managed_dir(&dir)? {
-            let layout = Layout::new(&dir, &root)?;
-            detach(&layout, &Trust::load()?)?;
-            for name in [
-                "garrysmod/addons",
-                "garrysmod",
-                "garrysmod/lua/bin",
-                "garrysmod/lua",
-                "garrysmod",
-                "bin/win64/locales",
-                "bin/win64",
-                "bin",
-            ] {
-                empty(&dir.join(name))?
-            }
-            empty(&dir)?;
-            empty(&root.join("profile"))?;
+        let trust = Trust::load()?;
+        for (id, _) in crate::projects::installed(&root)? {
+            let layout = crate::projects::profile(&root, &id)?;
+            purge_profile(&layout, &trust, true)?;
         }
+        empty(&root.join("profile"))?;
         clear_cache(&root)?
     }
     drop(update);

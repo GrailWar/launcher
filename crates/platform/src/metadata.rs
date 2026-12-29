@@ -8,12 +8,12 @@ use std::path::Path;
 pub struct Metadata(Connection);
 impl Metadata {
     pub fn open(root: &Path) -> Result<Self> {
-        std::fs::create_dir_all(root)?;
+        let meta = root.symlink_metadata()?;
+        ensure!(meta.is_dir() && !link(&meta), "linked profile");
         let db = root.join("installation.sqlite");
-        ensure!(
-            !db.symlink_metadata().is_ok_and(|m| link(&m)),
-            "linked database"
-        );
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            gwp::safe_join(root, &format!("installation.sqlite{suffix}"), true)?;
+        }
         let c = Connection::open(db)?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS generations(channel TEXT PRIMARY KEY, generation INTEGER NOT NULL);")?;

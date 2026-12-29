@@ -325,7 +325,8 @@ fn rollback_preflights_every_backup_and_can_resume_after_each_rename() -> Result
 fn unfinished_profile_is_recovered_before_cleanup() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let layout = crate::engine::profile(root)?;
+    let legacy = crate::engine::profile(root)?;
+    let layout = crate::projects::profile(root, "amber")?;
     let pending = layout.base.join("pending.json");
     let id = random_id();
     let dir = layout.base.join("transactions").join(&id);
@@ -343,6 +344,52 @@ fn unfinished_profile_is_recovered_before_cleanup() -> Result<()> {
     crate::engine::restore(root, &trust)?;
     assert!(!crate::engine::needs_recovery(root) && !dir.exists());
     assert_eq!(fs::read(layout.addon().join("old"))?, b"old");
+    assert!(!legacy.addon().exists());
+    assert!(crate::projects::pending(root)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn committed_profile_recovers_previous_reference_before_gc() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let layout = crate::projects::profile(root, "tundra")?;
+    let old = Active {
+        transaction: random_id(),
+        manifest: digest("one"),
+        channel: "testing".into(),
+        generation: 1,
+        ..Default::default()
+    };
+    let next = Active {
+        transaction: random_id(),
+        manifest: digest("two"),
+        generation: 2,
+        ..old.clone()
+    };
+    let tx = layout.base.join("transactions").join(&next.transaction);
+    fs::create_dir(&tx)?;
+    atomic(&tx.join("previous.json"), &serde_json::to_vec(&old)?)?;
+    let intent =
+        serde_json::json!({"id":next.transaction,"addon":false,"old_addon":false,"ops":[]});
+    atomic(
+        &layout.base.join("pending.json"),
+        &serde_json::to_vec(&intent)?,
+    )?;
+    atomic(
+        &layout.base.join("active.json"),
+        &serde_json::to_vec(&next)?,
+    )?;
+    assert_eq!(crate::projects::pending(root)?, ["tundra"]);
+    for _ in 0..2 {
+        crate::projects::recover(root)?;
+        assert_eq!(layout.current()?.manifest, next.manifest);
+        assert_eq!(
+            Active::read(&layout.base.join("previous.json"))?.manifest,
+            old.manifest
+        );
+        assert!(!tx.exists() && !crate::engine::needs_recovery(root));
+    }
     Ok(())
 }
 
@@ -702,9 +749,41 @@ fn signed_release_from_fixture() -> Result<()> {
         mirrors: vec![],
     };
     let envelope: Envelope = serde_json::from_slice(&fs::read(fixture.join("envelope.json"))?)?;
-    let mut manifest = envelope.verify(&trust.keys()?, "production", 7)?;
     let raw = serde_json::to_vec(&envelope)?;
-    let id = digest(&raw);
+    check_fixture(&fixture, &raw, &trust, Some(expected))
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a local signed control set and read-only access to the matching Steam installation"]
+fn control_release_from_catalog() -> Result<()> {
+    let fixture = std::path::PathBuf::from(
+        std::env::var_os("GW_TEST_CATALOG_DIR").context("missing catalog fixture")?,
+    );
+    let objects = std::path::PathBuf::from(
+        std::env::var_os("GW_TEST_CATALOG_OBJECTS").context("missing control set")?,
+    );
+    let mut trust = gw_session::Trust::load()?;
+    trust.manifest_keys = vec![hex::encode(
+        SigningKey::from_bytes(&[12; 32]).verifying_key().as_bytes(),
+    )];
+    let raw = fs::read(safe_join(&fixture, "control-release.json", false)?)?;
+    check_fixture(&objects, &raw, &trust, None)
+}
+
+#[cfg(windows)]
+fn check_fixture(
+    fixture: &Path,
+    raw: &[u8],
+    trust: &gw_session::Trust,
+    dll: Option<String>,
+) -> Result<()> {
+    ensure!(!running()?, "Закройте игру перед проверкой.");
+    let control = dll.is_none();
+    let envelope: Envelope = serde_json::from_slice(raw)?;
+    let mut manifest =
+        envelope.verify(&trust.keys()?, "production", if control { 1 } else { 7 })?;
+    let id = digest(raw);
     let home = tempfile::tempdir()?;
     let root = home.path();
     let steam = tempfile::tempdir()?;
@@ -721,16 +800,12 @@ fn signed_release_from_fixture() -> Result<()> {
     // Populate only the temporary library with stock bytes for the CEF
     // rollback test. Never place those bytes in a package or a saved fixture.
     let mut originals = BTreeMap::new();
-    if std::env::var_os("GW_TEST_CEF").is_some() {
+    if control || std::env::var_os("GW_TEST_CEF").is_some() {
         let stock = crate::steam::discover(None)?;
         assert_eq!(stock.build, game.build);
-        let cef = manifest
-            .packages
-            .iter()
-            .find(|p| p.id == "grailwar-cef")
-            .and_then(|p| p.module.as_ref())
-            .context("missing CEF")?;
-        originals.clone_from(&cef.originals);
+        for module in manifest.packages.iter().filter_map(|p| p.module.as_ref()) {
+            originals.extend(module.originals.clone());
+        }
         assert!(originals.contains_key("bin/win64/libcef.dll"));
         for (path, hash) in &originals {
             let src = safe_join(&stock.directory, path, false)?;
@@ -746,7 +821,7 @@ fn signed_release_from_fixture() -> Result<()> {
     let layout = crate::engine::profile(root)?;
     for package in &manifest.packages {
         let asset = &package.parts[0].asset;
-        let source = safe_join(&fixture, &format!("{}.gwp", package.id), false)?;
+        let source = safe_join(fixture, &format!("{}.gwp", package.id), false)?;
         assert_eq!(gwp::file_hash(&source)?, asset.sha256);
         fs::copy(
             source,
@@ -757,8 +832,11 @@ fn signed_release_from_fixture() -> Result<()> {
         signing: trust.package_keys(&manifest)?,
         ..Keys::default()
     };
-    keys.add_secret(Secret::new([9; 32]));
+    if !control {
+        keys.add_secret(Secret::new([9; 32]));
+    }
     let components = select(&manifest, &boot, &game)?;
+    let expected = dll.unwrap_or_else(|| components[RUNTIME].asset.sha256.clone());
     assert_eq!(components[RUNTIME].asset.sha256, expected);
     let hashes = components
         .iter()
@@ -774,7 +852,7 @@ fn signed_release_from_fixture() -> Result<()> {
         notify: Arc::new(|_| {}),
         cancel: CancellationToken::new(),
     }
-    .apply(&id, &raw)?;
+    .apply(&id, raw)?;
     let installed = Installed {
         manifest,
         selection,
@@ -783,12 +861,14 @@ fn signed_release_from_fixture() -> Result<()> {
     };
     let target = game.directory.join(RUNTIME);
     assert!(!target.exists());
-    assert_eq!(
-        fs::read(layout.addon().join("materials/renamed.png"))?,
-        b"new"
-    );
+    if !control {
+        assert_eq!(
+            fs::read(layout.addon().join("materials/renamed.png"))?,
+            b"new"
+        );
+    }
     assert_eq!(gwp::file_hash(layout.game.join(RUNTIME))?, expected);
-    crate::engine::attach(root, &game, &installed, &trust)?;
+    crate::engine::attach(root, &game, &installed, trust)?;
     assert_eq!(gwp::file_hash(&target)?, expected);
     for (path, hash) in &installed.components {
         assert_eq!(gwp::file_hash(game.directory.join(path))?, *hash);
@@ -797,20 +877,26 @@ fn signed_release_from_fixture() -> Result<()> {
     // An opt-in snapshot lets the isolated engine lab load the actual files
     // attached by Launcher after this temporary Steam fixture is restored.
     // Never export modules, Lua, credentials, or the user's Steam directory.
-    let export = std::env::var_os("GW_TEST_EXPORT_ADDON").map(std::path::PathBuf::from);
+    let export = if control {
+        None
+    } else {
+        std::env::var_os("GW_TEST_EXPORT_ADDON").map(std::path::PathBuf::from)
+    };
     let snapshot = export
         .as_ref()
-        .map(|dir| tempfile::tempdir_in(dir.parent().unwrap_or(&fixture)))
+        .map(|dir| tempfile::tempdir_in(dir.parent().unwrap_or(fixture)))
         .transpose()?;
     let mut shaders = 0;
     let mut footwork = 0;
+    let mut resources = 0;
     for (name, entry) in installed.manifest.resolved() {
         if installed.components.contains_key(name) || name.ends_with(".lua") {
             continue;
         }
         let shader = name.ends_with(".vcs");
         let motion = name.starts_with("models/grailwar/motion/footwork.");
-        if shader || motion {
+        resources += 1;
+        if control || shader || motion {
             assert_eq!(
                 gwp::file_hash(safe_join(&attached, name, false)?)?,
                 entry.sha256
@@ -831,11 +917,11 @@ fn signed_release_from_fixture() -> Result<()> {
             }
         }
     }
-    if std::env::var_os("GW_TEST_CONTENT_ROOT").is_some() || export.is_some() {
+    if !control && (std::env::var_os("GW_TEST_CONTENT_ROOT").is_some() || export.is_some()) {
         assert_eq!((shaders, footwork), (13, 4));
     }
     assert!(crate::steam::pe64(&target, true)?);
-    crate::engine::restore(root, &trust)?;
+    crate::engine::restore(root, trust)?;
     for path in installed.components.keys() {
         let file = game.directory.join(path);
         if let Some(hash) = originals.get(path) {
@@ -847,6 +933,17 @@ fn signed_release_from_fixture() -> Result<()> {
     assert!(!attached.join("shaders").exists());
     assert!(!attached.join("models/grailwar/motion").exists());
     assert!(!target.exists() && !crate::engine::needs_recovery(root));
+    if control {
+        assert!(!attached.exists());
+        assert_eq!(resources, layout.current()?.files.len());
+        println!(
+            "Verified {} native files and {resources} resources. Restored {} originals and removed {} added files in temporary Steam library, build {}.",
+            installed.components.len(),
+            originals.len(),
+            installed.components.len() - originals.len(),
+            game.build
+        );
+    }
     if let (Some(snapshot), Some(export)) = (snapshot, export) {
         assert!(export.is_absolute() && !export.try_exists()?);
         fs::rename(snapshot.path(), export)?;
@@ -993,6 +1090,194 @@ impl Modules {
             cancel: CancellationToken::new(),
         }
     }
+}
+
+impl Modules {
+    fn second(&self, id: &str) -> Result<Layout> {
+        let root = self.home.path();
+        let layout = crate::projects::profile(root, id)?;
+        let mut m = self.manifest.clone();
+        m.generation = 1;
+        let raw = serde_json::to_vec(&Envelope::sign(&m, &SigningKey::from_bytes(&[22; 32]))?)?;
+        Activation {
+            old: layout.current()?,
+            layout: layout.clone(),
+            manifest: m.clone(),
+            keys: Keys {
+                signing: self.api.trust.package_keys(&m)?,
+                ..Keys::default()
+            },
+            components: select(&m, &self.boot, &self.game)?,
+            full: true,
+            notify: Arc::new(|_| {}),
+            cancel: CancellationToken::new(),
+        }
+        .apply(&digest(&raw), &raw)?;
+        Ok(layout)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn project_cache_deduplicates() -> Result<()> {
+    let f = Modules::new()?;
+    let root = f.home.path();
+    let first = crate::engine::profile(root)?;
+    let before = first.objects().read_dir()?.count();
+    let second = f.second("amber")?;
+    assert_eq!(first.objects(), second.objects());
+    assert_eq!(before, second.objects().read_dir()?.count());
+    assert_ne!(first.addon(), second.addon());
+    assert_eq!(
+        crate::projects::version(root, "amber")?,
+        Some((1, "production".into()))
+    );
+    assert_eq!(cached_version(root)?, Some((3, "production".into())));
+    assert_eq!(
+        Metadata::open(second.metadata_root())?.floor("production")?,
+        1
+    );
+    fs::write(second.addon().join(MAP), b"changed")?;
+    assert_eq!(fs::read(first.addon().join(MAP))?, b"map data");
+    for bad in ["../other", "C:", "COM1", "con", "aux", "x.y", "a/b", "nul"] {
+        assert!(crate::projects::profile(root, bad).is_err(), "{bad}");
+    }
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+fn uninstall_preserves_other_project() -> Result<()> {
+    let f = Modules::new()?;
+    let root = f.home.path();
+    let second = f.second("amber")?;
+    let saved = second.current()?;
+    let user = second.game.join("notes.txt");
+    fs::write(&user, b"mine")?;
+    let old = crate::engine::profile(root)?.current()?;
+    clean(root, &f.api.trust)?;
+    assert_eq!(installed_release(root, &saved, &f.api.trust)?.generation, 1);
+    crate::projects::remove(root, "amber", &f.api.trust)?;
+    assert!(crate::projects::version(root, "amber")?.is_none());
+    assert_eq!(fs::read(user)?, b"mine");
+    clean(root, &f.api.trust)?;
+    assert_eq!(installed_release(root, &old, &f.api.trust)?.generation, 3);
+    for h in old.modules.values() {
+        assert!(second.objects().join(format!("{h}.gwp")).is_file())
+    }
+    assert!(crate::engine::profile(root)?.addon().join(MAP).exists());
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+fn profile_is_revalidated_after_a_junction_swap() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let foreign = root.join("foreign");
+    fs::create_dir(&foreign)?;
+    let layout = crate::projects::profile(root, "amber")?;
+    let original = root.join("projects").join("amber");
+    let moved = root.join("moved");
+    fs::rename(&original, &moved)?;
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(root)
+        .args(["/d", "/c", "mklink", "/J", r"projects\amber", "foreign"])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "Не удалось создать временную точку соединения: {:?}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let check = || -> Result<()> {
+        assert!(layout.validate_storage().is_err());
+        assert!(crate::projects::profile(root, "amber").is_err());
+        assert!(crate::projects::version(root, "amber").is_err());
+        assert!(clean(root, &gw_session::Trust::load()?).is_err());
+        assert_eq!(foreign.read_dir()?.count(), 0);
+        Ok(())
+    };
+    let verified = check();
+    fs::remove_dir(original)?;
+    verified
+}
+
+#[cfg(windows)]
+#[test]
+fn cleanup_retains_a_previous_generation_and_other_profiles_modules() -> Result<()> {
+    let f = Modules::new()?;
+    let root = f.home.path();
+    let layout = f.second("amber")?;
+    let original = layout.current()?;
+    let mut m = f.manifest.clone();
+    m.generation = 2;
+    m.packages.retain(|p| p.id != "option" && p.id != "styles");
+    let raw = serde_json::to_vec(&Envelope::sign(&m, &SigningKey::from_bytes(&[22; 32]))?)?;
+    Activation {
+        old: original.clone(),
+        layout: layout.clone(),
+        manifest: m.clone(),
+        keys: Keys {
+            signing: f.api.trust.package_keys(&m)?,
+            ..Keys::default()
+        },
+        components: select(&m, &f.boot, &f.game)?,
+        full: true,
+        notify: Arc::new(|_| {}),
+        cancel: CancellationToken::new(),
+    }
+    .apply(&digest(&raw), &raw)?;
+    let prior = Active::read(&layout.base.join("previous.json"))?;
+    assert_eq!(prior.manifest, original.manifest);
+    crate::projects::remove(root, "grailwar", &f.api.trust)?;
+    clean(root, &f.api.trust)?;
+    assert_eq!(installed_release(root, &prior, &f.api.trust)?.generation, 1);
+    for hash in prior.modules.values() {
+        assert!(layout.objects().join(format!("{hash}.gwp")).is_file());
+    }
+    let record = layout.base.join("previous.json");
+    fs::write(record, b"invalid")?;
+    let orphan = layout.objects().join(format!("{}.gwp", random_id()));
+    fs::write(&orphan, b"unknown")?;
+    assert!(clean(root, &f.api.trust).is_err());
+    assert!(orphan.exists());
+    Ok(())
+}
+#[cfg(windows)]
+#[test]
+fn failed_update_keeps_previous_install() -> Result<()> {
+    let f = Modules::new()?;
+    let layout = f.second("amber")?;
+    let prior = layout.current()?;
+    let mut m = f.manifest.clone();
+    m.generation = 2;
+    let raw = serde_json::to_vec(&Envelope::sign(&m, &SigningKey::from_bytes(&[22; 32]))?)?;
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let update = Activation {
+        old: prior.clone(),
+        layout: layout.clone(),
+        manifest: m.clone(),
+        keys: Keys {
+            signing: f.api.trust.package_keys(&m)?,
+            ..Keys::default()
+        },
+        components: select(&m, &f.boot, &f.game)?,
+        full: true,
+        notify: Arc::new(move |p| {
+            if p.phase == "activate" {
+                trigger.cancel()
+            }
+        }),
+        cancel,
+    };
+    assert!(update.apply(&digest(&raw), &raw).is_err());
+    layout.recover()?;
+    assert_eq!(layout.current()?.transaction, prior.transaction);
+    assert_eq!(fs::read(layout.addon().join(MAP))?, b"map data");
+    assert_eq!(
+        Metadata::open(layout.metadata_root())?.floor("production")?,
+        1
+    );
+    Ok(())
 }
 
 #[cfg(windows)]

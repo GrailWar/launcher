@@ -1,10 +1,13 @@
 use crate::{
     activation::{Active, Layout},
     api::{Api, Bootstrap, Server},
-    download::{Downloader, Limits, Reporter, progress, require_space},
+    catalog::{LEGACY_PROJECT, VerifiedBuild},
+    download::{Limits, Reporter, progress, require_space},
     graphics::{Graphics, Selected, select},
     identity::random_id,
     metadata::Metadata,
+    objects::{self, InstallPlan},
+    projects,
     steam::{Game, running},
 };
 use anyhow::{Context, Result, ensure};
@@ -27,12 +30,22 @@ pub struct Installed {
     pub components: BTreeMap<String, String>,
     pub(crate) selection: Selection,
 }
+impl Installed {
+    pub fn project(&self) -> &str {
+        &self.selection.project_id
+    }
+    pub fn build_id(&self) -> &str {
+        &self.selection.build_id
+    }
+}
 
 /// Keep the signed payload digest and the same selection for keys, admission
 /// and Runtime. The large base64 envelope stays on disk during the game.
 pub(crate) struct Selection {
     payload_hash: String,
     pub(crate) modules: Option<Vec<String>>,
+    project_id: String,
+    build_id: String,
 }
 impl Selection {
     fn resolve(
@@ -44,8 +57,11 @@ impl Selection {
         // Check the complete release: filtering can remove every optional module.
         let modular = m.packages.iter().any(|p| p.module.is_some());
         m.select_modules(prefs, Some(build))?;
+        let payload_hash = digest(STANDARD.decode(&env.payload)?);
         Ok(Self {
-            payload_hash: digest(STANDARD.decode(&env.payload)?),
+            project_id: LEGACY_PROJECT.into(),
+            build_id: payload_hash.clone(),
+            payload_hash,
             modules: modular.then(|| m.packages.iter().map(|p| p.id.clone()).collect()),
         })
     }
@@ -317,19 +333,42 @@ fn ready_files(
 }
 impl Update<'_> {
     pub async fn execute(&self) -> Result<Installed> {
-        self.prepare(None).await
+        self.prepare(LEGACY_PROJECT, None, None).await
     }
     pub async fn recheck(&self, menu: &crate::standby::Menu) -> Result<Installed> {
-        self.prepare(Some(menu)).await
+        self.prepare(LEGACY_PROJECT, None, Some(menu)).await
     }
-    async fn prepare(&self, menu: Option<&crate::standby::Menu>) -> Result<Installed> {
+    pub(crate) async fn prepare(
+        &self,
+        project: &str,
+        verified: Option<VerifiedBuild>,
+        menu: Option<&crate::standby::Menu>,
+    ) -> Result<Installed> {
+        ensure!(
+            projects::valid_project(project)
+                && match &verified {
+                    Some(b) =>
+                        b.project() == project
+                            && project != LEGACY_PROJECT
+                            && b.manifest().channel == self.server.channel
+                            && b.manifest().generation == self.server.generation
+                            && b.assignment
+                                .constraints
+                                .gmod_builds
+                                .contains(&self.game.build),
+                    None => project == LEGACY_PROJECT,
+                },
+            "Проект, сборка или версия игры изменились."
+        );
+        check(&self.cancel)?;
         let _lock = exclusive(self.root)?;
         let layout = if let Some(menu) = menu {
             menu.validate(self.game, self.api, self.server)?;
             Layout::in_use(&self.game.directory, self.root)?
         } else {
             ensure!(!running()?, "Закройте игру перед обновлением.");
-            let layout = crate::engine::profile(self.root)?;
+            projects::recover(self.root)?;
+            let layout = projects::profile(self.root, project)?;
             // Recovery has completed. Reclaim staging left by a process exit
             // before a journal was written, even on a subsequent fast launch.
             layout.tidy()?;
@@ -338,38 +377,69 @@ impl Update<'_> {
         let mut old = layout.current()?;
         layout.check_unknown(&old)?;
         let channel = &self.server.channel;
-        let cached = if self.full {
+        let cached = if self.full || verified.is_some() {
             None
         } else {
             cached_manifest(&layout, &old, self.api, self.server).ok()
         };
-        let fast = cached.is_some();
+        let fast = cached.is_some()
+            || !self.full
+                && verified
+                    .as_ref()
+                    .is_some_and(|b| b.assignment.runtime_envelope_sha256 == old.manifest);
         if let Some(menu) = menu {
             ensure!(
                 fast && menu.manifest() == old.manifest,
                 "Выпуск изменился. Закройте GMod и обновите клиент."
             );
         }
-        let (env, mut m) = match cached {
-            Some(pair) => pair,
-            None => self
-                .api
-                .manifest(channel)
-                .await?
-                .context("Для выбранного канала ещё нет выпуска.")?,
+        let (env, mut m, raw, assignment) = if let Some(build) = verified {
+            (
+                serde_json::from_slice::<Envelope>(&build.raw)?,
+                build.manifest,
+                build.raw,
+                Some(build.assignment),
+            )
+        } else {
+            let (env, m) = match cached {
+                Some(pair) => pair,
+                None => self
+                    .api
+                    .manifest(channel)
+                    .await?
+                    .context("Для выбранного канала ещё нет выпуска.")?,
+            };
+            let raw = serde_json::to_vec(&env)?;
+            (env, m, raw, None)
         };
         ensure!(
             Version::parse(VERSION)? >= Version::parse(&m.min_launcher)?,
             "Обновите GrailWar Launcher."
         );
-        let floor = Metadata::open(self.root)?.floor(channel)?;
+        let metadata = if menu.is_some() && project != LEGACY_PROJECT {
+            let dir =
+                projects::base(self.root, project)?.context("Нет подготовленной установки.")?;
+            Metadata::open(dir.parent().context("Нет профиля.")?)?
+        } else {
+            Metadata::open(layout.metadata_root())?
+        };
+        let floor = metadata.floor(channel)?;
+        drop(metadata);
         ensure!(
             m.generation >= floor
                 && m.generation >= self.server.generation
                 && (old.channel != *channel || m.generation >= old.generation),
             "Получена устаревшая версия."
         );
-        let selection = Selection::resolve(&mut m, &env, &self.graphics.modules, &self.game.build)?;
+        let mut selection =
+            Selection::resolve(&mut m, &env, &self.graphics.modules, &self.game.build)?;
+        let refs = if let Some(a) = assignment {
+            selection.project_id = a.project_id;
+            selection.build_id = a.build_id;
+            a.catalog_refs
+        } else {
+            Vec::new()
+        };
         let signing = self.api.trust.package_keys(&m)?;
         let mut components = select(&m, self.bootstrap, self.game)?;
         if menu.is_some() {
@@ -381,7 +451,6 @@ impl Update<'_> {
                 }
             }
         }
-        let raw = serde_json::to_vec(&env)?;
         drop(env);
         let id = digest(&raw);
         if old.channel == *channel && m.generation == old.generation {
@@ -391,39 +460,39 @@ impl Update<'_> {
             )
         }
         let assets = collect_assets(&m, &components);
-        let (report, cancel, objects) =
-            (self.notify.clone(), self.cancel.clone(), layout.objects());
-        let need = tokio::task::spawn_blocking(move || -> Result<Vec<(Asset, String)>> {
-            let mut need = vec![];
-            let total = assets.iter().map(|(a, _)| a.size).sum();
-            let mut meter = FileProgress::new("verify", total, &report, &cancel);
-            for (a, ext) in assets {
-                check(&cancel)?;
-                let file = objects.join(format!("{}.{ext}", a.sha256));
-                if !verified_file(&file, a.size, &a.sha256, meter.file(a.size))? {
-                    need.push((a, ext));
-                }
-            }
-            Ok(need)
+        let (report, cancel, home) = (self.notify.clone(), self.cancel.clone(), layout.clone());
+        let project_id = selection.project_id.clone();
+        let build_id = selection.build_id.clone();
+        let staging = objects::staging_bytes(&m, &old, &components)?;
+        let plan = tokio::task::spawn_blocking(move || {
+            InstallPlan::inspect(
+                &home,
+                &project_id,
+                &build_id,
+                assets,
+                &refs,
+                staging,
+                &report,
+                &cancel,
+            )
         })
         .await??;
-        if !need.is_empty() {
+        if !plan.missing.is_empty() {
             ensure!(
                 menu.is_none(),
                 "Повреждены файлы. Закройте GMod для восстановления."
             );
-            Downloader::new(
-                &layout.objects(),
+            plan.download(
+                &layout,
                 self.limits.clone(),
                 &self.api.trust.mirrors,
-                self.notify.clone(),
-                self.cancel.clone(),
-            )?
-            .fetch(&need)
+                &self.notify,
+                &self.cancel,
+            )
             .await?;
         }
         if fast
-            && need.is_empty()
+            && plan.missing.is_empty()
             && components == old.components
             && old.manifest == id
             && old.modules == module_hashes(&m)
@@ -444,6 +513,8 @@ impl Update<'_> {
                     menu.validate(self.game, self.api, self.server)?;
                 } else {
                     ensure!(!running()?, "Игра уже запущена.");
+                    layout.validate_storage()?;
+                    objects::clear_pin(&layout.base)?;
                 }
                 let hashes = previous
                     .components
@@ -465,17 +536,25 @@ impl Update<'_> {
             menu.is_none(),
             "Нужно обновить клиент или графику. Закройте GMod и повторите."
         );
+        require_space(fs2::available_space(&layout.game)?, staging)?;
         let mut keys = Keys {
             signing,
             ..Keys::default()
         };
         if m.packages.iter().any(|p| p.encryption_key.is_some()) {
-            let body = selection.request(&m, self.device, &self.game.build);
-            let mut values = Zeroizing::new(
-                self.api
-                    .json::<Vec<String>>(self.api.post("content").json(&body))
-                    .await?,
-            );
+            let mut body = selection.request(&m, self.device, &self.game.build);
+            let request = if project == LEGACY_PROJECT {
+                self.api.post("content")
+            } else {
+                body["server"] = serde_json::json!(self.server.id);
+                body["build_id"] = serde_json::json!(selection.build_id);
+                self.api.v2(
+                    reqwest::Method::POST,
+                    &format!("projects/{project}/content"),
+                )
+            };
+            let mut values =
+                Zeroizing::new(self.api.json::<Vec<String>>(request.json(&body)).await?);
             for s in values.iter_mut() {
                 keys.add_secret(Secret::new(gwp::key32(s)?))
             }
@@ -492,7 +571,8 @@ impl Update<'_> {
         };
         let current = id.clone();
         let manifest = tokio::task::spawn_blocking(move || updater.apply(&current, &raw)).await??;
-        let state = crate::engine::profile(self.root)?.current()?;
+        let state = projects::state(self.root, project)?;
+        ensure!(state.manifest == id, "Установка была изменена.");
         let hashes = state
             .components
             .into_iter()
@@ -529,8 +609,9 @@ impl Activation {
             notify,
             cancel,
         } = self;
+        layout.validate_storage()?;
         let vfs = Vfs::mount(&layout.objects(), &m, &keys, 16)?;
-        let db = Metadata::open(&layout.root)?;
+        let db = Metadata::open(layout.metadata_root())?;
         let all = m.resolved();
         let mut next = Active {
             transaction: random_id(),
@@ -625,18 +706,34 @@ impl Activation {
         check(&cancel)?;
         layout.commit(&old, &next, staged, &cancel, None)?;
         db.record(&m.channel, m.generation)?;
+        objects::clear_pin(&layout.base)?;
         layout.tidy()?;
         // Disabled modules leave the profile only after the new state is durable.
         // If a file is locked, manual cache cleaning can finish the job later.
-        for (name, hash) in &old.modules {
-            if next.modules.get(name) != Some(hash) && !next.modules.values().any(|v| v == hash) {
-                let _ = discard(&layout.objects(), &format!("{hash}.gwp"));
+        // In the single-profile case keep v1's immediate removal of optional
+        // modules. Otherwise only signed, reference-aware GC may free objects.
+        if old.manifest == next.manifest
+            && crate::projects::installed(&layout.root).is_ok_and(|all| {
+                all.len() == 1
+                    && all[0].1 == layout.base
+                    && !layout
+                        .base
+                        .join("previous.json")
+                        .try_exists()
+                        .unwrap_or(true)
+            })
+        {
+            for (name, hash) in &old.modules {
+                if next.modules.get(name) != Some(hash) && !next.modules.values().any(|v| v == hash)
+                {
+                    let _ = discard(&layout.objects(), &format!("{hash}.gwp"));
+                }
             }
-        }
-        let kept: BTreeSet<_> = next.components.values().map(|f| &f.asset.sha256).collect();
-        for c in old.components.values() {
-            if !kept.contains(&c.asset.sha256) {
-                let _ = discard(&layout.objects(), &format!("{}.bin", c.asset.sha256));
+            let kept: BTreeSet<_> = next.components.values().map(|f| &f.asset.sha256).collect();
+            for c in old.components.values() {
+                if !kept.contains(&c.asset.sha256) {
+                    let _ = discard(&layout.objects(), &format!("{}.bin", c.asset.sha256));
+                }
             }
         }
         notify(progress("ready", 1, 1));
@@ -654,9 +751,15 @@ fn discard(root: &Path, name: &str) -> Result<u64> {
     Ok(bytes)
 }
 pub fn module_status(root: &Path, m: &Manifest) -> Result<BTreeMap<String, &'static str>> {
-    let path = root.join("profile/garrysmod/.grailwar-platform/active.json");
+    project_module_status(root, crate::catalog::LEGACY_PROJECT, m)
+}
+pub fn project_module_status(
+    root: &Path,
+    project: &str,
+    m: &Manifest,
+) -> Result<BTreeMap<String, &'static str>> {
     let mut status = BTreeMap::new();
-    let state = Active::read(&path)?;
+    let state = crate::projects::state(root, project)?;
     if state.manifest.is_empty() {
         return Ok(status);
     }
@@ -705,17 +808,7 @@ pub fn module_status(root: &Path, m: &Manifest) -> Result<BTreeMap<String, &'sta
     Ok(status)
 }
 pub fn cached_version(root: &Path) -> Result<Option<(u64, String)>> {
-    let p = root.join("profile/garrysmod/.grailwar-platform/active.json");
-    let state = Active::read(&p)?;
-    if state.manifest.is_empty()
-        || !root
-            .join("releases")
-            .join(format!("{}.json", state.manifest))
-            .is_file()
-    {
-        return Ok(None);
-    }
-    Ok(Some((state.generation, state.channel)))
+    crate::projects::version(root, crate::catalog::LEGACY_PROJECT)
 }
 pub fn clean(root: &Path, trust: &gw_session::Trust) -> Result<u64> {
     let _lock = exclusive(root)?;
@@ -724,22 +817,34 @@ pub fn clean(root: &Path, trust: &gw_session::Trust) -> Result<u64> {
         !root.join(crate::uninstall::RECEIPT).try_exists()?,
         "Сначала восстановите файлы Steam."
     );
-    let paths = crate::engine::profile(root)?;
-    let current = paths.current()?;
+    crate::projects::recover(root)?;
+    let objects = gwp::safe_directory(root, "objects")?;
+    let releases = gwp::safe_directory(root, "releases")?;
     let mut keep = BTreeSet::new();
-    if !current.manifest.is_empty() {
-        let state = &current;
-        // Historical packages without module metadata are always retained.
-        let manifest = installed_release(root, state, trust)?;
-        for c in state.components.values() {
-            keep.insert(format!("{}.bin", c.asset.sha256));
-        }
-        for (asset, ext) in collect_assets(&manifest, &state.components) {
-            keep.insert(format!("{}.{ext}", asset.sha256));
+    let mut envelopes = BTreeSet::new();
+    for (id, base) in crate::projects::installed(root)? {
+        let layout = crate::projects::profile(root, &id)?;
+        layout.tidy()?;
+        objects::retain_pins(&base, &mut keep)?;
+        for name in ["active.json", "previous.json"] {
+            let state = Active::read(&base.join(name))?;
+            if state.manifest.is_empty() {
+                continue;
+            }
+            // Validate every reference before deleting the first file. Retain
+            // legacy packages that have no entry in Active.modules as well.
+            let manifest = installed_release(root, &state, trust)?;
+            envelopes.insert(state.manifest);
+            for c in state.components.values() {
+                keep.insert(format!("{}.bin", c.asset.sha256));
+            }
+            for (asset, ext) in collect_assets(&manifest, &state.components) {
+                keep.insert(format!("{}.{ext}", asset.sha256));
+            }
         }
     }
     let mut freed = 0;
-    for e in fs::read_dir(paths.objects())? {
+    for e in fs::read_dir(&objects)? {
         let f = e?;
         let name = f.file_name().to_string_lossy().into_owned();
         let Some((hash, ext)) = name.split_once('.') else {
@@ -750,24 +855,22 @@ pub fn clean(root: &Path, trust: &gw_session::Trust) -> Result<u64> {
             && f.file_type()?.is_file()
             && !link(&f.path().symlink_metadata()?)
         {
-            freed += discard(&paths.objects(), &name)?;
+            freed += discard(&objects, &name)?;
         }
     }
-    let releases = root.join("releases");
     for entry in fs::read_dir(&releases)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(value) = name.to_str() else { continue };
         if value
             .strip_suffix(".json")
-            .is_some_and(|id| gwp::is_hash(id) && id != current.manifest)
+            .is_some_and(|id| gwp::is_hash(id) && !envelopes.contains(id))
             && entry.file_type()?.is_file()
             && !link(&entry.path().symlink_metadata()?)
         {
             freed += discard(&releases, value)?;
         }
     }
-    paths.tidy()?;
     Ok(freed)
 }
 fn is_cache_file(hash: &str, ext: &str) -> bool {

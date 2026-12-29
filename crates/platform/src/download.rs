@@ -180,7 +180,12 @@ impl Downloader {
                     && !asset.urls.is_empty(),
                 "Отсутствует адрес загрузки."
             );
-            unique.insert((&asset.sha256, ext), (asset, ext));
+            if let Some((previous, kind)) = unique.insert(&asset.sha256, (asset, ext)) {
+                ensure!(
+                    previous.size == asset.size && kind == ext,
+                    "Противоречивое описание одного объекта."
+                );
+            }
         }
         let total = unique.values().try_fold(0u64, |n, (a, _)| {
             n.checked_add(a.size).context("size overflow")
@@ -225,7 +230,8 @@ impl Downloader {
             let mut retry = Duration::from_millis(400 << attempt.min(5));
             match self.transfer(a, &url, &tmp, &meter, &mut retry).await {
                 Ok(()) => {
-                    let file = tmp.clone();
+                    let file =
+                        gwp::safe_join(&self.root, &format!("{}.{ext}.partial", a.sha256), false)?;
                     let cancel = self.cancel.clone();
                     let actual = tokio::task::spawn_blocking(move || {
                         file_hash_with(file, |_| {
@@ -234,7 +240,8 @@ impl Downloader {
                         })
                     })
                     .await??;
-                    if actual == a.sha256 {
+                    if actual == a.sha256 && partial_size(&tmp, a.size).await? == a.size {
+                        gwp::safe_join(&self.root, &format!("{}.{ext}", a.sha256), true)?;
                         fs::rename(&tmp, &dest).await?;
                         meter
                             .lock()
@@ -310,13 +317,7 @@ impl Downloader {
             res.content_length().is_none_or(|n| n == a.size - pos),
             "Неверный размер объекта."
         );
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .append(pos > 0)
-            .create(true)
-            .truncate(pos == 0)
-            .open(tmp)
-            .await?;
+        let mut f = open_partial(tmp, pos)?;
         let mut stream = res.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| e.without_url())?;
@@ -336,6 +337,57 @@ impl Downloader {
         ensure!(pos == a.size, "Получена только часть файла.");
         Ok(())
     }
+}
+// A network round trip separates the Range request from the write. Open
+// without truncation and verify the actual handle before changing any bytes.
+fn open_partial(path: &Path, pos: u64) -> Result<fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).append(pos > 0).create(pos == 0);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let parent = path.parent().context("Нет каталога объектов.")?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Неверное имя объекта.")?;
+    gwp::safe_join(parent, name, true)?;
+    let f = options.open(path)?;
+    let meta = f.metadata()?;
+    ensure!(
+        meta.is_file() && !link(&meta) && (pos == 0 || meta.len() == pos),
+        "Изменился частичный файл."
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file owns a live handle for the duration of this call.
+        ensure!(
+            unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0
+                && info.nNumberOfLinks == 1,
+            "Небезопасный частичный файл."
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(meta.nlink() == 1, "Небезопасный частичный файл.");
+    }
+    if pos == 0 {
+        f.set_len(0)?;
+    }
+    Ok(fs::File::from_std(f))
 }
 async fn partial_size(tmp: &Path, size: u64) -> Result<u64> {
     match fs::symlink_metadata(tmp).await {

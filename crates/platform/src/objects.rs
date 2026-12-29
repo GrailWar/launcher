@@ -1,0 +1,319 @@
+//! Plan and verify cache reuse under the update lock. Only signed releases
+//! can construct transport objects; an IPC request cannot supply a URL.
+use crate::{
+    activation::{Active, Layout},
+    catalog::{CatalogRef, LEGACY_PROJECT},
+    download::{Downloader, Limits, Reporter, require_space},
+    graphics::Selected,
+    install::{FileProgress, check, verified_file},
+};
+use anyhow::{Context, Result, ensure};
+use gwp::{Asset, Manifest, is_hash, link, safe_join};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::ErrorKind,
+    path::Path,
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Gwp,
+    Bin,
+}
+impl Kind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Gwp => "gwp",
+            Self::Bin => "bin",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ObjectRef {
+    pub sha256: String,
+    pub size: u64,
+    pub source_id: String,
+    pub asset_id: Option<u64>,
+    pub kind: Kind,
+    #[serde(skip)]
+    urls: Vec<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct InstallPlan {
+    pub project_id: String,
+    pub build_id: String,
+    pub missing: Vec<ObjectRef>,
+    pub required_bytes: u64,
+    #[serde(skip)]
+    pins: Vec<(String, Kind)>,
+}
+
+const RESUME: &str = "resume.json";
+const MAX_PINS: usize = 4096;
+
+fn add(value: &mut u64, extra: u64) -> Result<()> {
+    *value = value
+        .checked_add(extra)
+        .context("Слишком большой объём установки.")?;
+    Ok(())
+}
+
+pub(crate) fn staging_bytes(m: &Manifest, old: &Active, native: &Selected) -> Result<u64> {
+    // Installed files and backups already occupy space. Reserve additional
+    // space for changed payloads, native cache entries and the staging copy.
+    let mut total = 0;
+    for (name, file) in m.resolved() {
+        if let Some(component) = native.get(name) {
+            if old.components.get(name) != Some(component) {
+                add(&mut total, file.size)?;
+                add(&mut total, file.size)?;
+            }
+        } else if !name.ends_with(".lua") && old.files.get(name) != Some(&file.sha256) {
+            add(&mut total, file.size)?;
+        }
+    }
+    for (name, file) in native {
+        if !file.asset.urls.is_empty() && old.components.get(name) != Some(file) {
+            add(&mut total, file.asset.size)?;
+        }
+    }
+    Ok(total)
+}
+
+impl InstallPlan {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn inspect(
+        layout: &Layout,
+        project: &str,
+        build_id: &str,
+        assets: Vec<(Asset, String)>,
+        refs: &[CatalogRef],
+        staging: u64,
+        report: &Reporter,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        ensure!(
+            is_hash(build_id) && crate::projects::valid_project(project),
+            "Неверная сборка."
+        );
+        let mut unique = BTreeMap::new();
+        let mut total = 0;
+        for (asset, ext) in assets {
+            asset.validate()?;
+            let kind = match ext.as_str() {
+                "gwp" => Kind::Gwp,
+                "bin" => Kind::Bin,
+                _ => anyhow::bail!("Неизвестный тип объекта."),
+            };
+            let (source_id, asset_id) = if project == LEGACY_PROJECT {
+                ("signed-v1".to_string(), None)
+            } else {
+                let r = refs
+                    .iter()
+                    .find(|r| r.sha256 == asset.sha256)
+                    .context("Отсутствует подписанный объект.")?;
+                ensure!(
+                    kind == Kind::Gwp
+                        && r.size == asset.size
+                        && r.source.valid()
+                        && asset.urls.len() == 1
+                        && crate::catalog::allowed_gwp(
+                            &asset.urls[0],
+                            &r.package_id,
+                            &asset.sha256
+                        ),
+                    "Неверный источник объекта."
+                );
+                (r.source.source_id.clone(), Some(r.source.asset_id))
+            };
+            let item = ObjectRef {
+                sha256: asset.sha256.clone(),
+                size: asset.size,
+                source_id,
+                asset_id,
+                kind,
+                urls: asset.urls,
+            };
+            if let Some(previous) = unique.insert(asset.sha256, item) {
+                ensure!(
+                    previous.kind == kind && previous.size == asset.size,
+                    "Противоречивое описание объекта."
+                );
+            } else {
+                add(&mut total, asset.size)?;
+            }
+        }
+        ensure!(unique.len() <= MAX_PINS, "Слишком много объектов.");
+        let mut meter = FileProgress::new("verify", total, report, cancel);
+        let mut required_bytes = staging;
+        let mut missing = Vec::new();
+        let mut pins = Vec::new();
+        let objects = layout.objects();
+        for item in unique.into_values() {
+            check(cancel)?;
+            let name = format!("{}.{}", item.sha256, item.kind.extension());
+            pins.push((item.sha256.clone(), item.kind));
+            let path = safe_join(&objects, &name, true)?;
+            if !verified_file(&path, item.size, &item.sha256, meter.file(item.size))? {
+                let partial = safe_join(&objects, &format!("{name}.partial"), true)?;
+                let have = match partial.symlink_metadata() {
+                    Ok(m) if m.is_file() && !link(&m) && m.len() <= item.size => m.len(),
+                    Ok(_) => 0,
+                    Err(e) if e.kind() == ErrorKind::NotFound => 0,
+                    Err(e) => return Err(e.into()),
+                };
+                add(&mut required_bytes, item.size - have)?;
+                missing.push(item);
+            }
+        }
+        Ok(Self {
+            project_id: project.into(),
+            build_id: build_id.into(),
+            missing,
+            required_bytes,
+            pins,
+        })
+    }
+    fn pin(&self, layout: &Layout) -> Result<()> {
+        crate::projects::validate_profile(&layout.root, &self.project_id, &layout.game)?;
+        layout.validate_storage()?;
+        gw_session::atomic(&layout.base.join(RESUME), &serde_json::to_vec(&self.pins)?)
+    }
+    pub(crate) async fn download(
+        &self,
+        layout: &Layout,
+        limits: Limits,
+        mirrors: &[String],
+        report: &Reporter,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        check(cancel)?;
+        require_space(fs2::available_space(&layout.game)?, self.required_bytes)?;
+        self.pin(layout)?;
+        let jobs = self
+            .missing
+            .iter()
+            .map(|o| {
+                (
+                    Asset {
+                        size: o.size,
+                        sha256: o.sha256.clone(),
+                        urls: o.urls.clone(),
+                    },
+                    o.kind.extension().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let hosts = if self.project_id == LEGACY_PROJECT {
+            mirrors
+        } else {
+            &[]
+        };
+        Downloader::new(
+            &layout.objects(),
+            limits,
+            hosts,
+            report.clone(),
+            cancel.clone(),
+        )?
+        .fetch(&jobs)
+        .await
+    }
+}
+
+pub(crate) fn retain_pins(base: &Path, keep: &mut BTreeSet<String>) -> Result<()> {
+    let path = base.join(RESUME);
+    let m = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        m.is_file() && !link(&m) && m.len() <= 512 << 10,
+        "Неверный журнал загрузки."
+    );
+    let pins: Vec<(String, Kind)> = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(
+        pins.len() <= MAX_PINS,
+        "Слишком много закреплённых объектов."
+    );
+    for (sha, kind) in pins {
+        ensure!(is_hash(&sha), "Неверный объект в журнале.");
+        let name = format!("{sha}.{}", kind.extension());
+        keep.insert(format!("{name}.partial"));
+        keep.insert(name);
+    }
+    Ok(())
+}
+pub(crate) fn clear_pin(base: &Path) -> Result<()> {
+    let path = base.join(RESUME);
+    match path.symlink_metadata() {
+        Ok(m) => {
+            ensure!(m.is_file() && !link(&m), "Неверный журнал загрузки.");
+            fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::Limits;
+
+    #[tokio::test]
+    async fn pin_survives_cancel_and_cleanup() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let layout = crate::projects::profile(tmp.path(), "amber")?;
+        let sha = gwp::digest(b"game");
+        let a = Asset {
+            sha256: sha.clone(),
+            size: 4,
+            urls: vec![
+                "https://github.com/GrailWar/content/releases/download/content/map.gwp".into(),
+            ],
+        };
+        let partial = layout.objects().join(format!("{sha}.gwp.partial"));
+        std::fs::write(&partial, b"ga")?;
+        let report: Reporter = std::sync::Arc::new(|_| {});
+        let stop = CancellationToken::new();
+        let plan = InstallPlan::inspect(
+            &layout,
+            "grailwar",
+            &gwp::digest("v1"),
+            vec![(a, "gwp".into())],
+            &[],
+            6,
+            &report,
+            &stop,
+        )?;
+        assert_eq!(plan.required_bytes, 8);
+        assert_eq!(plan.missing.len(), 1);
+        assert!(
+            plan.download(&layout, Limits::default(), &[], &report, &stop)
+                .await
+                .is_err()
+        );
+        let layout = crate::projects::profile(tmp.path(), "grailwar")?;
+        stop.cancel();
+        assert!(
+            plan.download(&layout, Limits::default(), &[], &report, &stop)
+                .await
+                .is_err()
+        );
+        plan.pin(&layout)?;
+        crate::install::clean(tmp.path(), &gw_session::Trust::load()?)?;
+        assert_eq!(std::fs::read(&partial)?, b"ga");
+        clear_pin(&layout.base)?;
+        crate::install::clean(tmp.path(), &gw_session::Trust::load()?)?;
+        assert!(!partial.exists());
+        Ok(())
+    }
+}
