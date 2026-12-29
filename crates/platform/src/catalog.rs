@@ -99,6 +99,40 @@ struct Recipe<'a> {
     catalog_ids: Vec<&'a str>,
 }
 
+/// Digest of the canonical GMod recipe shared with Web Core. Both sequences
+/// must be strictly sorted so the same build always has the same identity.
+pub fn gmod_build_id(
+    project: &str,
+    minimum: &str,
+    constraints: &GmodConstraints,
+    ids: Vec<&str>,
+) -> Result<String> {
+    let builds = &constraints.gmod_builds;
+    ensure!(
+        crate::projects::valid_project(project)
+            && (1..=256).contains(&ids.len())
+            && ids.iter().all(|id| is_hash(id))
+            && ids.windows(2).all(|p| p[0] < p[1])
+            && (1..=128).contains(&builds.len())
+            && builds
+                .iter()
+                .all(|s| (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit()))
+            && builds.windows(2).all(|p| p[0] < p[1]),
+        "Проверьте состав сборки и версии Garry’s Mod."
+    );
+    Version::parse(minimum)?;
+    Version::parse(&constraints.runtime)?;
+    Ok(digest(serde_json::to_vec(&Recipe {
+        schema: 2,
+        project_id: project,
+        adapter_id: "gmod",
+        adapter_version: 1,
+        min_launcher: minimum,
+        constraints,
+        catalog_ids: ids,
+    })?))
+}
+
 impl Assignment {
     pub(crate) fn verify(
         env: &Envelope,
@@ -175,20 +209,7 @@ impl Assignment {
             ids.push(r.catalog_id.as_str());
         }
         ensure!(
-            ids.windows(2).all(|p| p[0] < p[1]),
-            "Некорректный порядок каталогов."
-        );
-        let recipe = Recipe {
-            schema: a.schema,
-            project_id: project,
-            adapter_id: &a.adapter_id,
-            adapter_version: a.adapter_version,
-            min_launcher: &a.min_launcher,
-            constraints: &a.constraints,
-            catalog_ids: ids,
-        };
-        ensure!(
-            digest(serde_json::to_vec(&recipe)?) == a.build_id,
+            gmod_build_id(project, &a.min_launcher, &a.constraints, ids)? == a.build_id,
             "Изменён состав сборки."
         );
         Ok(a)

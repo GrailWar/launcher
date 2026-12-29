@@ -90,7 +90,15 @@ impl Reader {
             metadata.is_file() && !link(&metadata),
             "linked or non-regular GWP"
         );
-        let mut f = File::open(path)?;
+        Self::from_file(File::open(path)?, key, secret)
+    }
+    fn from_file(
+        mut f: File,
+        key: &VerifyingKey,
+        secret: Option<&Secret>,
+    ) -> Result<(Self, SignedIndex)> {
+        let metadata = f.metadata()?;
+        ensure!(metadata.is_file() && !link(&metadata), "invalid GWP handle");
         let (index, raw) = read_signed_index(&mut f, key)?;
         let secret = if let Some(id) = &index.encryption_key {
             let k = secret.context("decryption key required")?;
@@ -126,13 +134,31 @@ impl Reader {
         path: &Path,
         key: &VerifyingKey,
         secret: Option<&Secret>,
-        mut progress: impl FnMut(u64, u64) -> Result<()>,
+        progress: impl FnMut(u64, u64) -> Result<()>,
     ) -> Result<VerifiedObject> {
         let (reader, raw) = Self::open_signed(path, key, secret)?;
+        reader.verify_signed(raw, progress)
+    }
+    /// Callers retaining an open read-only file can upload the same object
+    /// after verification without resolving a user-selected path again.
+    pub fn verify_file(
+        file: File,
+        key: &VerifyingKey,
+        secret: Option<&Secret>,
+        progress: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<VerifiedObject> {
+        let (reader, raw) = Self::from_file(file, key, secret)?;
+        reader.verify_signed(raw, progress)
+    }
+    fn verify_signed(
+        self,
+        raw: SignedIndex,
+        mut progress: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<VerifiedObject> {
         let mut hash = Sha256::new();
         hash.update(raw.header);
         let mut done = HEADER_SIZE;
-        reader.verify_blocks(
+        self.verify_blocks(
             |block, _| {
                 done += u64::from(block.stored);
                 progress(done, raw.size)
@@ -141,7 +167,7 @@ impl Reader {
         )?;
         ensure!(
             done + raw.raw.len() as u64 + TRAILER_SIZE == raw.size
-                && reader.file.lock().metadata()?.len() == raw.size,
+                && self.file.lock().metadata()?.len() == raw.size,
             "GWP changed during verification"
         );
         hash.update(&raw.raw);
@@ -149,7 +175,7 @@ impl Reader {
         hash.update(raw.signature);
         progress(raw.size, raw.size)?;
         Ok(VerifiedObject {
-            index: reader.index,
+            index: self.index,
             size: raw.size,
             sha256: hex::encode(hash.finalize()),
             header: raw.header,
