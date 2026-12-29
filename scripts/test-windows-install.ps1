@@ -21,18 +21,37 @@ if ($Exe.Count -ne 1) {throw 'Expected one Launcher NSIS setup.'}
 $Dir = Join-Path $Root 'Launcher'
 $Bin = Join-Path $Dir 'grailwar-launcher.exe'
 $Uninstall = Join-Path $Dir 'uninstall.exe'
-$Marker = Join-Path $DataRoot 'settings.json'
+$Markers = @(
+    'settings.json'
+    'projects\amber\settings.json'
+    'projects\amber\join-times.json'
+    ('objects\' + ('a' * 64) + '.gwp.partial')
+    ('artwork\' + ('b' * 64) + '.webp')
+)
+$Personal = Join-Path $DataRoot 'projects\other\installations\default\user\saves\world\level.dat'
 foreach ($Phase in @('update','keep','purge')) {
     Start-GrailWarSmokeProcess $Exe[0].FullName "/S /D=$Dir"
     foreach ($Path in @($Key,$Bin,$Uninstall)) {
         if (!(Test-Path -LiteralPath $Path)) {throw "Missing $Path"}
     }
-    New-Item -ItemType Directory -Path $DataRoot -Force | Out-Null
-    [IO.File]::WriteAllText($Marker,'{"auto_update":false}')
+    foreach ($Relative in $Markers) {
+        $Marker = Join-Path $DataRoot $Relative
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $Marker)) | Out-Null
+        [IO.File]::WriteAllText($Marker,'{"auto_update":false}')
+    }
+    if ($Phase -eq 'update') {
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $Personal)) | Out-Null
+        [IO.File]::WriteAllText($Personal,'player-owned')
+    }
     $Flags = switch ($Phase) {'update' {'/UPDATE'} 'keep' {''} 'purge' {'/DELETEAPPDATA'}}
     # The documented _?= parameter keeps the parent process attached until cleanup ends.
     Start-GrailWarSmokeProcess $Uninstall "/S $Flags _?=$Dir"
     if ((Test-Path -LiteralPath $Bin) -or (Test-Path -LiteralPath $Key)) {throw 'Uninstall incomplete'}
-    if ((Test-Path -LiteralPath $Marker) -ne ($Phase -ne 'purge')) {throw "Wrong data retention for $Phase"}
+    foreach ($Relative in $Markers) {
+        $Marker = Join-Path $DataRoot $Relative
+        if ((Test-Path -LiteralPath $Marker) -ne ($Phase -ne 'purge')) {throw "Wrong data retention for $Phase ($Relative)"}
+        if ($Phase -ne 'purge' -and [IO.File]::ReadAllText($Marker) -cne '{"auto_update":false}') {throw "Changed data for $Phase ($Relative)"}
+    }
+    if ([IO.File]::ReadAllText($Personal) -cne 'player-owned') {throw "User save changed during $Phase"}
 }
 Write-Output 'Install, update-mode removal, uninstall and purge passed for GrailWar Launcher'

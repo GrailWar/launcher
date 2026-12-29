@@ -45,8 +45,20 @@ fn app_lock_and_scoped_purge() -> Result<()> {
     let object = assets.join(format!("{id}.bin.partial"));
     fs::write(&object, b"partial")?;
     fs::write(assets.join("notes.txt"), b"user")?;
+    let project = root.join("projects/amber");
+    let save = project.join("installations/default/user/saves/world/level.dat");
+    fs::create_dir_all(save.parent().unwrap())?;
+    fs::write(&save, b"player-owned")?;
+    let artwork = root.join("artwork").join(format!("{id}.webp"));
+    fs::create_dir_all(artwork.parent().unwrap())?;
+    fs::write(&artwork, b"cached")?;
+    for path in ["settings.json", "join-times.json"] {
+        fs::write(project.join(path), b"{}")?;
+    }
     clear_cache(root)?;
-    assert!(!object.exists());
+    assert!(!object.exists() && !artwork.exists());
+    assert!(!project.join("settings.json").exists() && !project.join("join-times.json").exists());
+    assert_eq!(fs::read(&save)?, b"player-owned");
     assert!(assets.join("notes.txt").is_file() && folder.join("user.png").is_file());
     Ok(())
 }
