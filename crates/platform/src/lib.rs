@@ -12,6 +12,7 @@ pub mod graphics;
 pub mod identity;
 pub mod install;
 mod metadata;
+pub mod minecraft;
 pub mod objects;
 pub mod operations;
 pub mod play;

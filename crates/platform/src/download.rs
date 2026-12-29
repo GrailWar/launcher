@@ -375,6 +375,14 @@ fn open_partial(path: &Path, pos: u64) -> Result<fs::File> {
         meta.is_file() && !link(&meta) && (pos == 0 || meta.len() == pos),
         "Изменился частичный файл."
     );
+    require_single_link(&f)?;
+    if pos == 0 {
+        f.set_len(0)?;
+    }
+    Ok(fs::File::from_std(f))
+}
+
+pub(crate) fn require_single_link(f: &std::fs::File) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -386,18 +394,18 @@ fn open_partial(path: &Path, pos: u64) -> Result<fs::File> {
         ensure!(
             unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } != 0
                 && info.nNumberOfLinks == 1,
-            "Небезопасный частичный файл."
+            "Недопустимая жёсткая ссылка в управляемом каталоге."
         );
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(meta.nlink() == 1, "Небезопасный частичный файл.");
+        ensure!(
+            f.metadata()?.nlink() == 1,
+            "Недопустимая жёсткая ссылка в управляемом каталоге."
+        );
     }
-    if pos == 0 {
-        f.set_len(0)?;
-    }
-    Ok(fs::File::from_std(f))
+    Ok(())
 }
 async fn partial_size(tmp: &Path, size: u64) -> Result<u64> {
     match fs::symlink_metadata(tmp).await {

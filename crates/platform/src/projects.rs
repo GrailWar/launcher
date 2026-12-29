@@ -47,6 +47,11 @@ fn existing(root: &Path, rel: &str) -> Result<Option<PathBuf>> {
     Ok(Some(at))
 }
 
+pub(crate) fn existing_managed(root: &Path, id: &str, folder: &str) -> Result<Option<PathBuf>> {
+    ensure!(valid_project(folder), "Неверный каталог файлов.");
+    existing(root, &format!("{}/managed/{folder}", relative(id)?))
+}
+
 pub(crate) fn profile(root: &Path, id: &str) -> Result<Layout> {
     let path = safe_directory(root, &relative(id)?)?;
     Layout::for_profile(&path, root, id)

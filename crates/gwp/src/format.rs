@@ -29,9 +29,16 @@ pub fn file_hash(p: impl AsRef<Path>) -> Result<String> {
 /// Report bytes read between bounded reads. Returning an error cancels the hash.
 pub fn file_hash_with(
     p: impl AsRef<Path>,
+    progress: impl FnMut(u64) -> Result<()>,
+) -> Result<String> {
+    reader_hash_with(File::open(p)?, progress)
+}
+/// Hash from the current position of an already checked handle without
+/// reopening a possibly replaced pathname.
+pub fn reader_hash_with(
+    mut f: impl Read,
     mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<String> {
-    let mut f = File::open(p)?;
     let mut h = Sha256::new();
     let mut buf = vec![0; 256 * 1024];
     let mut done = 0;
