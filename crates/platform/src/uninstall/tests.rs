@@ -136,6 +136,7 @@ fn uninstall_requires_signature_restores_stock_and_preserves_user_files() -> Res
         files,
         components,
         modules: BTreeMap::new(),
+        catalogs: vec![],
         manifest: hash,
         channel: "testing".into(),
         generation: 1,

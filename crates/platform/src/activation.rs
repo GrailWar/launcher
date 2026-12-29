@@ -35,6 +35,9 @@ pub struct Active {
     /// Old installations recorded file hashes only. Rebuild this index once on upgrade.
     #[serde(default)]
     pub modules: BTreeMap<String, String>,
+    /// Cache references only. The signed assignment is verified on every visit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalogs: Vec<String>,
 }
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -158,6 +161,7 @@ impl Active {
                     "production" | "testing" | "development"
                 )
                 && self.modules.len() <= 256
+                && crate::objects::valid_catalogs(&self.catalogs)
                 && self
                     .modules
                     .iter()

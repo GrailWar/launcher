@@ -477,12 +477,14 @@ impl Update<'_> {
         let (report, cancel, home) = (self.notify.clone(), self.cancel.clone(), layout.clone());
         let project_id = selection.project_id.clone();
         let build_id = selection.build_id.clone();
+        let envelope = id.clone();
         let staging = objects::staging_bytes(&m, &old, &components)?;
         let plan = tokio::task::spawn_blocking(move || {
             InstallPlan::inspect(
                 &home,
                 &project_id,
                 &build_id,
+                &envelope,
                 assets,
                 &refs,
                 staging,
@@ -576,6 +578,7 @@ impl Update<'_> {
             layout,
             old,
             manifest: m,
+            catalogs: plan.pins.catalogs,
             keys,
             components,
             full: self.full,
@@ -604,6 +607,7 @@ struct Activation {
     layout: Layout,
     old: Active,
     manifest: Manifest,
+    catalogs: Vec<String>,
     keys: Keys,
     components: Selected,
     full: bool,
@@ -616,6 +620,7 @@ impl Activation {
             layout,
             old,
             manifest: m,
+            catalogs,
             keys,
             components,
             full,
@@ -633,6 +638,7 @@ impl Activation {
             generation: m.generation,
             components,
             modules: module_hashes(&m),
+            catalogs,
             files: BTreeMap::new(),
         };
         let mut reusable = BTreeSet::new();
@@ -836,10 +842,15 @@ pub fn clean(root: &Path, trust: &gw_session::Trust) -> Result<u64> {
     let releases = gwp::safe_directory(root, "releases")?;
     let mut keep = BTreeSet::new();
     let mut envelopes = BTreeSet::new();
+    let mut catalogs: BTreeMap<_, _> = projects::catalog_dirs(root)?
+        .into_iter()
+        .map(|(id, dir)| (id, (dir, BTreeSet::new())))
+        .collect();
     for (id, base) in crate::projects::installed(root)? {
         let layout = crate::projects::profile(root, &id)?;
         layout.tidy()?;
-        objects::retain_pins(&base, &mut keep)?;
+        let mut refs = BTreeSet::new();
+        objects::pins(&base)?.retain(&mut keep, &mut envelopes, &mut refs);
         for name in ["active.json", "previous.json"] {
             let state = Active::read(&base.join(name))?;
             if state.manifest.is_empty() {
@@ -849,12 +860,21 @@ pub fn clean(root: &Path, trust: &gw_session::Trust) -> Result<u64> {
             // legacy packages that have no entry in Active.modules as well.
             let manifest = installed_release(root, &state, trust)?;
             envelopes.insert(state.manifest);
+            if state.catalogs.is_empty() {
+                // Pre-index v2 profiles do not identify their descriptors.
+                // Keep the entire project cache until both states have changed.
+                catalogs.remove(&id);
+            }
+            refs.extend(state.catalogs);
             for c in state.components.values() {
                 keep.insert(format!("{}.bin", c.asset.sha256));
             }
             for (asset, ext) in collect_assets(&manifest, &state.components) {
                 keep.insert(format!("{}.{ext}", asset.sha256));
             }
+        }
+        if let Some((_, retained)) = catalogs.get_mut(&id) {
+            *retained = refs;
         }
     }
     let mut freed = 0;
@@ -872,17 +892,26 @@ pub fn clean(root: &Path, trust: &gw_session::Trust) -> Result<u64> {
             freed += discard(&objects, &name)?;
         }
     }
-    for entry in fs::read_dir(&releases)? {
+    freed += clean_documents(&releases, &envelopes)?;
+    for (id, (dir, keep)) in catalogs {
+        projects::validate_catalogs(root, &id, &dir)?;
+        freed += clean_documents(&dir, &keep)?;
+    }
+    Ok(freed)
+}
+fn clean_documents(dir: &Path, keep: &BTreeSet<String>) -> Result<u64> {
+    let mut freed = 0;
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(value) = name.to_str() else { continue };
         if value
             .strip_suffix(".json")
-            .is_some_and(|id| gwp::is_hash(id) && !envelopes.contains(id))
+            .is_some_and(|id| gwp::is_hash(id) && !keep.contains(id))
             && entry.file_type()?.is_file()
             && !link(&entry.path().symlink_metadata()?)
         {
-            freed += discard(&releases, value)?;
+            freed += discard(dir, value)?;
         }
     }
     Ok(freed)
@@ -891,4 +920,4 @@ fn is_cache_file(hash: &str, ext: &str) -> bool {
     gwp::is_hash(hash) && matches!(ext, "gwp" | "bin" | "gwp.partial" | "bin.partial")
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

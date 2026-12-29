@@ -84,6 +84,7 @@ fn install_repair_remove_and_block_unexpected() -> Result<()> {
             layout: layout.clone(),
             old,
             manifest: m,
+            catalogs: vec![],
             keys: Keys {
                 signing: vec![key.verifying_key()],
                 ..Keys::default()
@@ -521,6 +522,7 @@ fn native_package_profile_and_steam_recovery() -> Result<()> {
         layout: layout.clone(),
         old: layout.current()?,
         manifest: m,
+        catalogs: vec![],
         keys: Keys {
             signing: vec![key.verifying_key()],
             ..Default::default()
@@ -790,6 +792,55 @@ fn control_release_from_catalog() -> Result<()> {
 }
 
 #[cfg(windows)]
+pub(crate) fn control_game(
+    steam: &Path,
+    manifest: &Manifest,
+    stock_cef: bool,
+) -> Result<(Game, BTreeMap<String, String>)> {
+    steam_fixture(steam)?;
+    let build = &manifest
+        .packages
+        .iter()
+        .find(|p| p.files.iter().any(|f| f.path == RUNTIME))
+        .and_then(|p| p.module.as_ref())
+        .context("missing Runtime")?
+        .builds[0];
+    record(steam, build, 4)?;
+    let game = crate::steam::discover(Some(steam))?;
+    // Populate only the temporary library with stock bytes for the CEF
+    // rollback test. Never place those bytes in a package or a saved fixture.
+    let mut originals = BTreeMap::new();
+    if stock_cef {
+        let stock = crate::steam::discover(None)?;
+        assert_eq!(stock.build, game.build);
+        for module in manifest.packages.iter().filter_map(|p| p.module.as_ref()) {
+            originals.extend(module.originals.clone());
+        }
+        assert!(originals.contains_key("bin/win64/libcef.dll"));
+        for (path, hash) in &originals {
+            let src = safe_join(&stock.directory, path, false)?;
+            assert_eq!(gwp::file_hash(&src)?, *hash);
+            fs::copy(src, safe_join(&game.directory, path, true)?)?;
+        }
+    }
+    Ok((game, originals))
+}
+
+#[cfg(windows)]
+pub(crate) fn seed_objects(fixture: &Path, layout: &Layout, manifest: &Manifest) -> Result<()> {
+    for package in &manifest.packages {
+        let asset = &package.parts[0].asset;
+        let source = safe_join(fixture, &format!("{}.gwp", package.id), false)?;
+        assert_eq!(gwp::file_hash(&source)?, asset.sha256);
+        fs::copy(
+            source,
+            layout.objects().join(format!("{}.gwp", asset.sha256)),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn check_fixture(
     fixture: &Path,
     raw: &[u8],
@@ -805,47 +856,18 @@ fn check_fixture(
     let home = tempfile::tempdir()?;
     let root = home.path();
     let steam = tempfile::tempdir()?;
-    steam_fixture(steam.path())?;
-    let build = &manifest
-        .packages
-        .iter()
-        .find(|p| p.files.iter().any(|f| f.path == RUNTIME))
-        .and_then(|p| p.module.as_ref())
-        .context("missing Runtime")?
-        .builds[0];
-    record(steam.path(), build, 4)?;
-    let game = crate::steam::discover(Some(steam.path()))?;
-    // Populate only the temporary library with stock bytes for the CEF
-    // rollback test. Never place those bytes in a package or a saved fixture.
-    let mut originals = BTreeMap::new();
-    if control || std::env::var_os("GW_TEST_CEF").is_some() {
-        let stock = crate::steam::discover(None)?;
-        assert_eq!(stock.build, game.build);
-        for module in manifest.packages.iter().filter_map(|p| p.module.as_ref()) {
-            originals.extend(module.originals.clone());
-        }
-        assert!(originals.contains_key("bin/win64/libcef.dll"));
-        for (path, hash) in &originals {
-            let src = safe_join(&stock.directory, path, false)?;
-            assert_eq!(gwp::file_hash(&src)?, *hash);
-            fs::copy(src, safe_join(&game.directory, path, true)?)?;
-        }
-    }
+    let (game, originals) = control_game(
+        steam.path(),
+        &manifest,
+        control || std::env::var_os("GW_TEST_CEF").is_some(),
+    )?;
     let boot: Bootstrap = serde_json::from_value(serde_json::json!({
         "protocol":crate::PROTOCOL,"servers":[],"news":[],"discord":gw_presence::Config::default(),
-        "maintenance":false,"gmod_builds":[build],"updater":""
+        "maintenance":false,"gmod_builds":[game.build],"updater":""
     }))?;
     let selection = Selection::resolve(&mut manifest, &envelope, &BTreeMap::new(), &game.build)?;
     let layout = crate::engine::profile(root)?;
-    for package in &manifest.packages {
-        let asset = &package.parts[0].asset;
-        let source = safe_join(fixture, &format!("{}.gwp", package.id), false)?;
-        assert_eq!(gwp::file_hash(&source)?, asset.sha256);
-        fs::copy(
-            source,
-            layout.objects().join(format!("{}.gwp", asset.sha256)),
-        )?;
-    }
+    seed_objects(fixture, &layout, &manifest)?;
     let mut keys = Keys {
         signing: trust.package_keys(&manifest)?,
         ..Keys::default()
@@ -864,6 +886,7 @@ fn check_fixture(
         layout: layout.clone(),
         old: layout.current()?,
         manifest,
+        catalogs: vec![],
         keys,
         components,
         full: true,
@@ -1074,6 +1097,7 @@ impl Modules {
             old: layout.current()?,
             layout,
             manifest: manifest.clone(),
+            catalogs: vec![],
             keys: Keys {
                 signing: api.trust.package_keys(&manifest)?,
                 ..Default::default()
@@ -1121,6 +1145,7 @@ impl Modules {
             old: layout.current()?,
             layout: layout.clone(),
             manifest: m.clone(),
+            catalogs: vec![digest("prior")],
             keys: Keys {
                 signing: self.api.trust.package_keys(&m)?,
                 ..Keys::default()
@@ -1224,7 +1249,11 @@ fn cleanup_retains_a_previous_generation_and_other_profiles_modules() -> Result<
     let f = Modules::new()?;
     let root = f.home.path();
     let layout = f.second("amber")?;
+    let catalogs = gwp::safe_directory(root, "projects/amber/catalogs")?;
+    let previous_catalog = catalogs.join(format!("{}.json", digest("prior")));
+    fs::write(&previous_catalog, b"prior")?;
     let original = layout.current()?;
+    assert_eq!(original.catalogs, [digest("prior")]);
     let mut m = f.manifest.clone();
     m.generation = 2;
     m.packages.retain(|p| p.id != "option" && p.id != "styles");
@@ -1233,6 +1262,7 @@ fn cleanup_retains_a_previous_generation_and_other_profiles_modules() -> Result<
         old: original.clone(),
         layout: layout.clone(),
         manifest: m.clone(),
+        catalogs: vec![digest("now")],
         keys: Keys {
             signing: f.api.trust.package_keys(&m)?,
             ..Keys::default()
@@ -1243,20 +1273,80 @@ fn cleanup_retains_a_previous_generation_and_other_profiles_modules() -> Result<
         cancel: CancellationToken::new(),
     }
     .apply(&digest(&raw), &raw)?;
+    let current_catalog = catalogs.join(format!("{}.json", digest("now")));
+    fs::write(&current_catalog, b"now")?;
+    assert_eq!(layout.current()?.catalogs, [digest("now")]);
+    let stale = catalogs.join(format!("{}.json", digest("old")));
+    fs::write(&stale, b"stale catalog")?;
+    let personal = catalogs.join("notes.json");
+    fs::write(&personal, b"notes")?;
+    let other = gwp::safe_directory(root, "projects/other/catalogs")?;
+    let unopened = other.join(previous_catalog.file_name().unwrap());
+    fs::write(&unopened, b"other project")?;
     let prior = Active::read(&layout.base.join("previous.json"))?;
     assert_eq!(prior.manifest, original.manifest);
     crate::projects::remove(root, "grailwar", &f.api.trust)?;
-    clean(root, &f.api.trust)?;
+    assert!(clean(root, &f.api.trust)? >= 26);
+    assert!(!stale.exists() && !unopened.exists());
+    assert_eq!(fs::read(&personal)?, b"notes");
+    assert_eq!(fs::read(&previous_catalog)?, b"prior");
+    assert_eq!(fs::read(&current_catalog)?, b"now");
+    assert_eq!(clean(root, &f.api.trust)?, 0);
     assert_eq!(installed_release(root, &prior, &f.api.trust)?.generation, 1);
     for hash in prior.modules.values() {
         assert!(layout.objects().join(format!("{hash}.gwp")).is_file());
     }
     let record = layout.base.join("previous.json");
+    let mut broken = serde_json::to_value(&prior)?;
+    broken.as_object_mut().unwrap().remove("catalogs");
+    fs::write(&record, serde_json::to_vec(&broken)?)?;
+    fs::write(&stale, b"untouched")?;
+    assert_eq!(clean(root, &f.api.trust)?, 0);
+    assert!(stale.exists(), "preserve pre-index profile descriptors");
+    broken["catalogs"] = serde_json::json!(["../outside"]);
+    fs::write(&record, serde_json::to_vec(&broken)?)?;
+    assert!(clean(root, &f.api.trust).is_err());
+    assert!(stale.exists());
     fs::write(record, b"invalid")?;
     let orphan = layout.objects().join(format!("{}.gwp", random_id()));
     fs::write(&orphan, b"unknown")?;
     assert!(clean(root, &f.api.trust).is_err());
     assert!(orphan.exists());
+    Ok(())
+}
+
+#[test]
+fn cleanup_rejects_a_linked_catalog_directory_before_removing_objects() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let outside = tempfile::tempdir()?;
+    let target = outside.path().join(format!("{}.json", digest("private")));
+    fs::write(&target, b"private")?;
+    let objects = gwp::safe_directory(root, "objects")?;
+    let orphan = objects.join(format!("{}.bin", random_id()));
+    fs::write(&orphan, b"not reached")?;
+    let project = gwp::safe_directory(root, "projects/amber")?;
+    let link = project.join("catalogs");
+    #[cfg(windows)]
+    ensure!(
+        std::process::Command::new("cmd.exe")
+            .current_dir(&project)
+            .args(["/d", "/c", "mklink", "/J", "catalogs"])
+            .arg(outside.path())
+            .output()?
+            .status
+            .success()
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path(), &link)?;
+    let result = clean(root, &gw_session::Trust::load()?);
+    #[cfg(windows)]
+    fs::remove_dir(&link)?;
+    #[cfg(unix)]
+    fs::remove_file(&link)?;
+    assert!(result.is_err());
+    assert_eq!(fs::read(target)?, b"private");
+    assert!(orphan.is_file());
     Ok(())
 }
 #[cfg(windows)]
@@ -1274,6 +1364,7 @@ fn failed_update_keeps_previous_install() -> Result<()> {
         old: prior.clone(),
         layout: layout.clone(),
         manifest: m.clone(),
+        catalogs: vec![digest("next")],
         keys: Keys {
             signing: f.api.trust.package_keys(&m)?,
             ..Keys::default()

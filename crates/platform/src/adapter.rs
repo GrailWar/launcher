@@ -282,6 +282,9 @@ pub fn check_steam(path: &Path) -> Result<()> {
     steam::discover(Some(path)).map(|_| ())
 }
 
+#[cfg(all(test, windows))]
+mod control;
+
 #[cfg(test)]
 mod tests {
     use super::*;

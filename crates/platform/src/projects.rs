@@ -93,16 +93,11 @@ pub fn resumable(root: &Path, id: &str) -> Result<bool> {
     let Some(dir) = base(root, id)? else {
         return Ok(false);
     };
-    let mut pinned = std::collections::BTreeSet::new();
-    crate::objects::retain_pins(&dir, &mut pinned)?;
-    Ok(!pinned.is_empty())
+    Ok(!crate::objects::pins(&dir)?.objects.is_empty())
 }
 
-pub(crate) fn installed(root: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut found = Vec::new();
-    if let Some(dir) = base(root, LEGACY_PROJECT)? {
-        found.push((LEGACY_PROJECT.to_owned(), dir));
-    }
+fn local_projects(root: &Path) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
     if let Some(dir) = existing(root, "projects")? {
         for item in dir.read_dir()? {
             let item = item?;
@@ -112,12 +107,40 @@ pub(crate) fn installed(root: &Path) -> Result<Vec<(String, PathBuf)>> {
             if name == LEGACY_PROJECT || !valid_project(&name) {
                 continue;
             }
-            if let Some(dir) = base(root, &name)? {
-                found.push((name, dir));
-            }
+            ids.push(name);
+        }
+    }
+    Ok(ids)
+}
+
+pub(crate) fn installed(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for id in std::iter::once(LEGACY_PROJECT.to_owned()).chain(local_projects(root)?) {
+        if let Some(dir) = base(root, &id)? {
+            found.push((id, dir));
         }
     }
     Ok(found)
+}
+
+// Browsing a project can populate its catalogs before it has an installation.
+pub(crate) fn catalog_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for id in local_projects(root)? {
+        if let Some(dir) = existing(root, &format!("projects/{id}/catalogs"))? {
+            found.push((id, dir));
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn validate_catalogs(root: &Path, id: &str, path: &Path) -> Result<()> {
+    ensure!(
+        valid_project(id)
+            && existing(root, &format!("projects/{id}/catalogs"))?.as_deref() == Some(path),
+        "Каталог проекта изменился во время очистки."
+    );
+    Ok(())
 }
 
 pub(crate) fn pending(root: &Path) -> Result<Vec<String>> {
