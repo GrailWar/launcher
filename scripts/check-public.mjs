@@ -36,6 +36,7 @@ function verify(name,read) {
   if(!allowed.test(name)||generated.test(name)||(!allowedFile.test(name)&&!['.gitattributes','.gitignore','LICENSE'].includes(name))
       ||name.split('/').some(s=>['..','server','web-main','content','dev','publisher','grailwar-main','gamemode','runtime','client-runtime'].includes(s.toLowerCase()))
       ||(/\.(pub|gwp|expected)$/i.test(name)&&!name.startsWith('crates/gwp/vectors/v1/'))
+      ||/(^|\/)web2-policy[.-]/i.test(name)
       ||/(^|\/)(?:client-github|client\.server|builder|secrets?|db|web2-bridge|client-launcher|game-db|package-keys|security|backup|npd)\.|\.secrets\.json$/i.test(name)) {
     return blocked(name)
   }

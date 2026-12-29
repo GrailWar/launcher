@@ -27,6 +27,8 @@ node_modules/
 **/client-launcher.json
 **/builder.json
 **/web2-bridge.json
+**/web2-policy.json
+**/web2-policy-*.json
 **/db.json
 **/game-db.json
 **/package-keys.json
