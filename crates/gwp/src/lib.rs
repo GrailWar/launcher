@@ -1,5 +1,7 @@
 //! Shared GWP format, local editor operations, installer and in-process VFS.
+mod catalog;
 mod format;
+pub use catalog::*;
 mod manifest;
 mod modules;
 pub use modules::*;

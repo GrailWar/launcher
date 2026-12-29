@@ -22,6 +22,21 @@ pub struct Reader {
 }
 /// Parse and authenticate metadata before allocating any compression buffers.
 pub fn read_index<R: Read + Seek>(f: &mut R, public: &VerifyingKey) -> Result<(Index, u64)> {
+    let (idx, raw) = read_signed_index(f, public)?;
+    Ok((idx, raw.size))
+}
+
+struct SignedIndex {
+    header: [u8; 12],
+    raw: Vec<u8>,
+    signature: [u8; 64],
+    size: u64,
+}
+
+fn read_signed_index<R: Read + Seek>(
+    f: &mut R,
+    public: &VerifyingKey,
+) -> Result<(Index, SignedIndex)> {
     let size = f.seek(SeekFrom::End(0))?;
     ensure!(
         (HEADER_SIZE + TRAILER_SIZE..=MAX_PART).contains(&size),
@@ -50,14 +65,33 @@ pub fn read_index<R: Read + Seek>(f: &mut R, public: &VerifyingKey) -> Result<(I
     f.read_exact(&mut raw)?;
     let idx = authenticate(public, &h, &raw, &sig)?;
     idx.validate(end)?;
-    Ok((idx, size))
+    Ok((
+        idx,
+        SignedIndex {
+            header: h,
+            raw,
+            signature: sig,
+            size,
+        },
+    ))
 }
 
 impl Reader {
     pub fn open(path: &Path, key: &VerifyingKey, secret: Option<&Secret>) -> Result<Self> {
-        ensure!(!link(&path.symlink_metadata()?), "linked GWP");
+        Ok(Self::open_signed(path, key, secret)?.0)
+    }
+    fn open_signed(
+        path: &Path,
+        key: &VerifyingKey,
+        secret: Option<&Secret>,
+    ) -> Result<(Self, SignedIndex)> {
+        let metadata = path.symlink_metadata()?;
+        ensure!(
+            metadata.is_file() && !link(&metadata),
+            "linked or non-regular GWP"
+        );
         let mut f = File::open(path)?;
-        let (index, size) = read_index(&mut f, key)?;
+        let (index, raw) = read_signed_index(&mut f, key)?;
         let secret = if let Some(id) = &index.encryption_key {
             let k = secret.context("decryption key required")?;
             ensure!(*id == key_id(k.as_slice()), "wrong decryption key");
@@ -65,12 +99,15 @@ impl Reader {
         } else {
             None
         };
-        Ok(Self {
-            file: Mutex::new(f),
-            index,
-            secret,
-            size,
-        })
+        Ok((
+            Self {
+                file: Mutex::new(f),
+                index,
+                secret,
+                size: raw.size,
+            },
+            raw,
+        ))
     }
     pub fn index(&self) -> &Index {
         &self.index
@@ -80,11 +117,58 @@ impl Reader {
     }
     /// Stream checked blocks in physical order. Commit the destination only
     /// after the stored payload and all catalog file hashes have matched.
-    pub fn verify_with(&self, mut visit: impl FnMut(&Block, &[u8]) -> Result<()>) -> Result<()> {
+    pub fn verify_with(&self, visit: impl FnMut(&Block, &[u8]) -> Result<()>) -> Result<()> {
+        self.verify_blocks(visit, None)
+    }
+    /// Use the same handle and the exact authenticated bytes for both the
+    /// file hash and the decoded content checks. No second open by path.
+    pub fn verify_object(
+        path: &Path,
+        key: &VerifyingKey,
+        secret: Option<&Secret>,
+        mut progress: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<VerifiedObject> {
+        let (reader, raw) = Self::open_signed(path, key, secret)?;
+        let mut hash = Sha256::new();
+        hash.update(raw.header);
+        let mut done = HEADER_SIZE;
+        reader.verify_blocks(
+            |block, _| {
+                done += u64::from(block.stored);
+                progress(done, raw.size)
+            },
+            Some(&mut hash),
+        )?;
+        ensure!(
+            done + raw.raw.len() as u64 + TRAILER_SIZE == raw.size
+                && reader.file.lock().metadata()?.len() == raw.size,
+            "GWP changed during verification"
+        );
+        hash.update(&raw.raw);
+        hash.update((raw.raw.len() as u32).to_le_bytes());
+        hash.update(raw.signature);
+        progress(raw.size, raw.size)?;
+        Ok(VerifiedObject {
+            index: reader.index,
+            size: raw.size,
+            sha256: hex::encode(hash.finalize()),
+            header: raw.header,
+            raw_index: raw.raw,
+            signature: raw.signature,
+        })
+    }
+    fn verify_blocks(
+        &self,
+        mut visit: impl FnMut(&Block, &[u8]) -> Result<()>,
+        mut whole: Option<&mut Sha256>,
+    ) -> Result<()> {
         let mut stored = Sha256::new();
         let mut files = BTreeMap::<&str, Sha256>::new();
         for (i, b) in self.index.blocks.iter().enumerate() {
             let raw = self.stored(i)?;
+            if let Some(h) = &mut whole {
+                h.update(&raw);
+            }
             if self.index.catalog.is_some() {
                 stored.update(&raw);
             }

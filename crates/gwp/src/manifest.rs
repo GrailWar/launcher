@@ -286,20 +286,7 @@ impl Envelope {
         channel: &str,
         min_generation: u64,
     ) -> Result<Manifest> {
-        let key = keys
-            .iter()
-            .find(|k| key_id(k.as_bytes()) == self.key_id)
-            .context("untrusted manifest key")?;
-        ensure!(
-            self.payload.len() <= MAX_MANIFEST * 4 / 3 + 4 && self.signature.len() == 128,
-            "invalid envelope"
-        );
-        let body = STANDARD.decode(&self.payload)?;
-        ensure!(body.len() <= MAX_MANIFEST, "manifest too large");
-        key.verify_strict(
-            &[MANIFEST_DOMAIN, &body].concat(),
-            &Signature::from_slice(&hex::decode(&self.signature)?)?,
-        )?;
+        let body = self.verified_payload(keys, MANIFEST_DOMAIN, MAX_MANIFEST)?;
         let m: Manifest = serde_json::from_slice(&body)?;
         ensure!(
             m.channel == channel && m.generation >= min_generation,
@@ -307,6 +294,31 @@ impl Envelope {
         );
         m.validate()?;
         Ok(m)
+    }
+
+    pub fn verified_payload(
+        &self,
+        keys: &[VerifyingKey],
+        domain: &[u8],
+        max: usize,
+    ) -> Result<Vec<u8>> {
+        let key = keys
+            .iter()
+            .find(|k| key_id(k.as_bytes()) == self.key_id)
+            .context("untrusted signing key")?;
+        ensure!(
+            max <= MAX_MANIFEST
+                && self.payload.len() <= max.div_ceil(3) * 4
+                && self.signature.len() == 128,
+            "invalid envelope"
+        );
+        let body = STANDARD.decode(&self.payload)?;
+        ensure!(body.len() <= max, "signed document too large");
+        key.verify_strict(
+            &[domain, &body].concat(),
+            &Signature::from_slice(&hex::decode(&self.signature)?)?,
+        )?;
+        Ok(body)
     }
 }
 #[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
