@@ -42,6 +42,8 @@ pub fn save_joins(root: &Path, id: &str, times: &JoinTimes) -> Result<()> {
 
 pub struct Library {
     pub account: String,
+    // All GMod projects use the same local Steam folder preference.
+    pub steam_revision: u64,
     pub selected: String,
     pub directory: ProjectDirectory,
     pub checked: Option<Instant>,
@@ -53,6 +55,7 @@ impl Library {
     pub fn new(root: &Path, account: String) -> Self {
         let mut library = Self {
             account,
+            steam_revision: 0,
             selected: LEGACY_PROJECT.into(),
             directory: ProjectDirectory::legacy(),
             checked: None,

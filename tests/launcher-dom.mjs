@@ -36,7 +36,8 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
     problem:null,discord:'unconfigured',activity:'launcher',label:'В лаунчере',progress:null,busy:false,version:'0.2.0'}
   const prefs=new Map([['grailwar',model.settings]])
   const health={game:true,installed:true,updater:false}
-  const account={providers:['steam'],result:null}
+  const chooser={selected:false}
+  const account={providers:['steam'],result:null,current:identity}
   const approvals=[]
   const timeout=w.setTimeout.bind(w)
   w.setTimeout=(fn,ms,...args)=>ms===2400?approvals.push(fn):timeout(fn,ms,...args)
@@ -51,12 +52,19 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
       if(errors[cmd])throw Error(errors[cmd])
       switch(cmd){
         case 'plugin:event|listen':events[args.event]=callbacks[args.handler];return 1
-        case 'profile':return identity
+        case 'profile':return account.current
         case 'login_providers':return account.providers
-        case 'login':return {id:'1'.repeat(32),code:'11111111',expires:Math.floor(Date.now()/1000)+300}
+        case 'login':{
+          const id=calls.filter(c=>c.cmd==='login').length.toString(16).repeat(32)
+          return {id,code:id.slice(0,8),expires:Math.floor(Date.now()/1000)+300}
+        }
+        case 'open_login':return
         case 'exchange':
           assert.deepEqual(Object.keys(args),['id'])
-          if(account.result)identity=account.result
+          return !!account.result
+        case 'finish_login':
+          assert.deepEqual(Object.keys(args),['id'])
+          if(account.result)account.current=account.result
           return account.result
         case 'cancel_login':return
         case 'overview':{
@@ -74,6 +82,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
           return
         case 'cancel':case 'enter_map':return
         case 'modules':return {revision:'c'.repeat(64),rows:catalog.map(m=>({...m,enabled:m.required||(model.settings.graphics.modules[m.id]??m.enabled)}))}
+        case 'choose_steam':return args.reset||chooser.selected
         case 'diagnostics':return args.extended?{
           game:{build:'12345',branch:'public'},installed:[4,'production'],release_keys:1,package_keys:2,updater:false,
           timings:[['Загрузка',10]],joins:{normal:1000,menu:800,map:300,preparation:1200},
@@ -83,7 +92,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
         case 'save':model.settings=args.settings;return
         case 'perform':return ''
         case 'refresh':case 'page':return
-        case 'logout':identity=null;first.play=second.play=null;return
+        case 'logout':account.current=null;first.play=second.play=null;return
         default:throw Error('Unexpected command '+cmd)
       }
     },
@@ -109,7 +118,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   }
   const progress=async payload=>{events.progress({payload});await tick()}
   const approve=async p=>{account.result=p;assert(approvals.length);approvals.shift()();await tick()}
-  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health,account,approve,defer}
+  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health,chooser,account,approve,defer}
 }
 {
   const f=await fixture(null,seat,true,true)
@@ -153,6 +162,177 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   assert(f.d.querySelector('[data-action="link-microsoft"]'))
   assert(!f.d.querySelector('[data-action="unlink-steam"]'))
   assert.equal(f.calls.filter(c=>c.cmd==='login_providers').length,0)
+  f.finish()
+}
+{
+  const steam={...user,provider:'steam',providers:['steam'],links_enabled:true,account_id:'a'.repeat(32)}
+  const f=await fixture(steam)
+  await f.click('account')
+  await f.click('link-microsoft')
+  const release=f.defer('exchange')
+  // The Web Core has already applied the two browser proofs, while this
+  // client has yet to receive the updated profile.
+  const linked={...steam,providers:['microsoft','steam']}
+  await f.approve(linked)
+  await f.click('back')
+  f.account.current=linked
+  await release()
+  await f.click('account')
+  assert(f.d.querySelector('[data-action="unlink-microsoft"]'),'A committed browser link remained stale after reopening the profile')
+  assert(!f.calls.some(c=>c.cmd==='finish_login'||c.cmd==='refresh'))
+  await f.click('unlink-microsoft')
+  assert(f.d.querySelector('[data-action="confirm-unlink-microsoft"]'))
+  await f.click('back')
+  const profile=f.defer('profile')
+  await f.click('account')
+  assert(!f.d.querySelector('[data-action="unlink-microsoft"]:not(:disabled)'),'Enabled a stale link action before verification')
+  assert(!f.d.querySelector('[data-action="logout"]').disabled)
+  await f.click('back')
+  await f.click('settings')
+  f.account.current={...linked,name:'Чужой профиль',account_id:'b'.repeat(32)}
+  await profile()
+  assert(f.d.querySelector('#preferences')&&!f.d.querySelector('#dialog-status'))
+  assert.equal(f.d.querySelector('#account b').textContent,user.name)
+  await f.click('back')
+  await f.click('account')
+  assert(!f.d.body.textContent.includes('Чужой профиль'))
+  assert(!f.d.querySelector('.identity-link [data-action]:not(:disabled)'))
+  await f.click('back')
+  f.errors.profile='Не удалось связаться с grailwar.ru. internal-test-value'
+  await f.click('account')
+  assert(!f.d.querySelector('.identity-link [data-action]:not(:disabled)'))
+  assert(!f.d.body.textContent.includes('internal-test-value'))
+  await f.click('logout')
+  assert.equal(f.d.querySelector('#account').textContent.trim(),'Профиль')
+  f.finish()
+}
+{
+  const f=await fixture(null,seat,true,true)
+  await f.click('login')
+  const release=f.defer('exchange')
+  await f.approve(user)
+  await f.click('back')
+  await f.click('settings')
+  await release()
+  await f.update()
+  assert.equal(f.d.querySelector('#account').textContent.trim(),'Профиль','Cancelled login changed the active profile')
+  assert(!f.calls.some(c=>c.cmd==='finish_login'||c.cmd==='refresh')&&!f.runs().length,'Cancelled login resumed game preparation')
+  assert(f.d.querySelector('dialog').open&&f.d.querySelector('#preferences'))
+  f.finish()
+}
+{
+  const f=await fixture(null)
+  const release=f.defer('login')
+  await f.click('login')
+  await f.click('back')
+  await release()
+  assert(!f.calls.some(c=>c.cmd==='open_login'),'A cancelled login opened the system browser')
+  assert(f.calls.some(c=>c.cmd==='cancel_login'))
+  await f.click('login')
+  await f.approve(user)
+  assert.equal(f.calls.filter(c=>c.cmd==='open_login').length,1)
+  assert.equal(f.calls.filter(c=>c.cmd==='finish_login').length,1)
+  assert.equal(f.calls.find(c=>c.cmd==='finish_login').args.id,'2'.repeat(32))
+  assert.equal(f.d.querySelector('#account b').textContent,user.name)
+  f.finish()
+}
+{
+  const f=await fixture(null)
+  const dialog=f.d.querySelector('dialog')
+  // Browsers queue 'close' as a separate task, even if another flow reuses the dialog.
+  dialog.close=function(){this.open=false}
+  await f.click('login')
+  const release=f.defer('exchange')
+  await f.approve(user)
+  await f.click('back')
+  await f.click('login')
+  dialog.dispatchEvent(new dialog.ownerDocument.defaultView.Event('close'))
+  await release()
+  assert.deepEqual(f.calls.filter(c=>c.cmd==='cancel_login').map(c=>c.args.id),['1'.repeat(32)])
+  assert.equal(f.d.querySelector('.code').textContent,'22222222')
+  assert(!f.calls.some(c=>c.cmd==='finish_login'))
+  const finish=f.defer('finish_login')
+  await f.approve({...user,name:'Второй'})
+  assert(!dialog.open||!dialog.querySelector('[data-action="back"]:not(:disabled)'),'Cancel offered after final confirmation')
+  const w=dialog.ownerDocument.defaultView
+  assert(!dialog.dispatchEvent(new w.Event('cancel',{cancelable:true})))
+  dialog.dispatchEvent(new w.MouseEvent('click',{clientX:999,clientY:999,bubbles:true}))
+  assert(dialog.open,'Backdrop dismissed the account commit')
+  await finish()
+  assert(dialog.dispatchEvent(new w.Event('cancel',{cancelable:true})))
+  assert.equal(f.d.querySelector('#account b').textContent,'Второй')
+  assert.deepEqual(f.calls.filter(c=>c.cmd==='finish_login').map(c=>c.args.id),['2'.repeat(32)])
+  f.finish()
+}
+{
+  const f=await fixture(null)
+  await f.click('login')
+  f.errors.finish_login='Срок подтверждения истёк. internal-test-value'
+  await f.approve(user)
+  assert(!f.d.querySelector('dialog').open)
+  assert.equal(f.calls.filter(c=>c.cmd==='cancel_login').length,1)
+  assert.equal(f.d.querySelector('#account').textContent.trim(),'Профиль')
+  assert.match(f.d.querySelector('#toast').textContent,/ещё раз/)
+  assert(!f.d.body.textContent.includes('internal-test-value'))
+  delete f.errors.finish_login
+  await f.click('login')
+  await f.approve(user)
+  assert.equal(f.d.querySelector('#account b').textContent,user.name)
+  f.finish()
+}
+{
+  const f=await fixture(user)
+  const field=await f.modules()
+  f.d.querySelector('[data-tab="general"]').click()
+  const checks=()=>f.calls.filter(c=>c.cmd==='diagnostics').length
+  const previous=checks()
+  await f.click('choose')
+  assert(!f.d.querySelector('#dialog-status'),'Cancelled Steam folder selection reported success')
+  assert.equal(checks(),previous,'Cancelled folder selection started a scan')
+  assert(field('extra'))
+  const release=f.defer('choose_steam')
+  f.chooser.selected=true
+  await f.click('choose')
+  for(const action of ['choose','reset-steam','save']){
+    assert(f.d.querySelector(`[data-action="${action}"]`).disabled,`Concurrent ${action} during folder selection`)
+  }
+  await release()
+  const last=f.calls.filter(c=>c.cmd==='choose_steam').at(-1)
+  assert.equal(last.args.projectId,'grailwar')
+  assert.equal(last.args.reset,false)
+  assert.equal(checks(),previous+1)
+  assert.match(f.d.querySelector('#dialog-status').textContent,/проверен/)
+  assert(!field('extra'),'Previously checked modules survived a change of Steam installation')
+  f.d.querySelector('[data-tab="modules"]').click()
+  await tick()
+  assert(field('extra'))
+  assert.equal(f.calls.filter(c=>c.cmd==='modules').length,2)
+  field('extra').click()
+  f.d.querySelector('[data-tab="general"]').click()
+  await f.click('reset-steam')
+  assert(field('extra').checked)
+  assert.equal(f.calls.filter(c=>c.cmd==='choose_steam').length,2,'Unsaved module choices lost')
+  assert.match(f.d.querySelector('#form-error').textContent,/модул/)
+  field('extra').click()
+  f.health.game=false
+  await f.click('reset-steam')
+  assert.equal(f.calls.filter(c=>c.cmd==='choose_steam').at(-1).args.reset,true)
+  assert(!f.d.querySelector('#dialog-status.good'),'Unresolved automatic Steam path reported success')
+  assert.match(f.d.querySelector('#dialog-status').textContent,/Steam/)
+  f.finish()
+}
+for(const rejected of [false,true]){
+  const f=await fixture(user)
+  await f.click('settings')
+  f.chooser.selected=true
+  const release=f.defer('choose_steam')
+  await f.click('choose')
+  await f.click('back')
+  await f.click('account')
+  if(rejected)f.errors.choose_steam='Не найден Steam.'
+  await release()
+  assert(!f.d.querySelector('#dialog-status'),'Late folder selection wrote into another window')
+  assert(f.d.querySelector('dialog').open&&f.d.querySelector('.profile-line'))
   f.finish()
 }
 {
@@ -674,6 +854,20 @@ auto.finish()
   await f.click('diagnostics')
   assert.doesNotMatch(f.d.body.textContent,/Runtime|SHA-256|test.invalid|internal-test-value|stack trace|Диагностика|Подписи выпусков|production:4/)
   assert(!f.d.querySelector('[data-action="report"]'))
+  f.finish()
+}
+for(const rejected of [false,true]){
+  const f=await fixture({...user,staff:true},seat)
+  await f.click('diagnostics')
+  await f.click('report')
+  const release=f.defer('report')
+  await f.click('send')
+  await f.click('back')
+  await f.click('settings')
+  if(rejected)f.errors.report='Недостаточно прав.'
+  await release()
+  assert(f.d.querySelector('dialog').open&&f.d.querySelector('#preferences'),'Late report dismissed the settings')
+  assert(!f.d.querySelector('#dialog-status'),'Late report wrote into another window')
   f.finish()
 }
 {

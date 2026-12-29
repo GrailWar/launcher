@@ -123,6 +123,7 @@ impl Feed {
 // Compare the exact choice again under the library lock before committing it.
 struct ProjectView {
     account: String,
+    steam_revision: u64,
     card: ProjectCard,
     settings: Settings,
 }
@@ -130,12 +131,17 @@ impl ProjectView {
     fn capture(l: &Library, id: &str) -> Result<Self> {
         Ok(Self {
             account: l.account.clone(),
+            steam_revision: l.steam_revision,
             card: l.require_selected(id)?.clone(),
             settings: l.prefs(id),
         })
     }
     fn check(&self, l: &Library) -> Result<()> {
         ensure!(l.account == self.account, "Учётная запись изменилась.");
+        ensure!(
+            l.steam_revision == self.steam_revision,
+            "Папка Steam изменилась. Откройте настройки ещё раз."
+        );
         ensure!(
             l.require_selected(&self.card.project_id)? == &self.card,
             "Проект изменился. Откройте его ещё раз."
@@ -188,6 +194,7 @@ impl ProjectView {
         let server = self.settings.select(boot).context("Выберите сервер.")?;
         Ok(gwp::digest(serde_json::to_vec(&(
             &self.account,
+            self.steam_revision,
             &self.card,
             &self.settings,
             (
@@ -752,7 +759,7 @@ pub async fn choose_steam(
     state: State<'_, Arc<Hub>>,
     project_id: String,
     reset: bool,
-) -> Reply<()> {
+) -> Reply<bool> {
     let view = {
         let l = state.library.lock();
         l.context(&project_id).map_err(error)?;
@@ -762,12 +769,12 @@ pub async fn choose_steam(
         None
     } else {
         let Some(steam) = desktop::pick(app, "Папка Steam со steam.exe").await? else {
-            return Ok(());
+            return Ok(false);
         };
         adapter::check_steam(&steam).map_err(error)?;
         Some(steam)
     };
-    let library = state.library.lock();
+    let mut library = state.library.lock();
     view.check(&library).map_err(error)?;
     let active = state.work.lock();
     if active.active()
@@ -783,7 +790,8 @@ pub async fn choose_steam(
     } else if path.try_exists().map_err(error)? {
         std::fs::remove_file(path).map_err(error)?;
     }
-    Ok(())
+    library.steam_revision += 1;
+    Ok(true)
 }
 #[tauri::command]
 pub async fn diagnostics(
@@ -1016,8 +1024,16 @@ mod tests {
         let mut updated = game.clone();
         updated.build = "98765432".into();
         assert_ne!(form(&library, &boot, &updated, "release-1")?, initial);
-        library.account = "bob".into();
+        updated = game.clone();
+        updated.directory = home.join("another-game");
+        assert_ne!(form(&library, &boot, &updated, "release-1")?, initial);
+        let open = ProjectView::capture(&library, LEGACY_PROJECT)?;
+        library.steam_revision += 1;
+        assert!(open.check(&library).is_err());
         assert_ne!(form(&library, &boot, &game, "release-1")?, initial);
+        let refreshed = form(&library, &boot, &game, "release-1")?;
+        library.account = "bob".into();
+        assert_ne!(form(&library, &boot, &game, "release-1")?, refreshed);
         Ok(())
     }
 

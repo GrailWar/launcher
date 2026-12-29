@@ -1,5 +1,5 @@
 //! Launcher account, file dialog and trusted site navigation commands.
-use gw_platform::api::{AccountAction, Api, Pairing, Pending, Profile, Provider};
+use gw_platform::api::{AccountAction, Api, Pairing, Pending, Profile, Provider, VerifiedExchange};
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -12,7 +12,28 @@ pub fn error(e: impl std::fmt::Display) -> String {
 }
 pub struct Account {
     pub api: RwLock<Api>,
-    pending: Mutex<Option<Pending>>,
+    pending: Mutex<Option<Login>>,
+}
+struct Login {
+    pair: Pending,
+    step: LoginStep,
+}
+enum LoginStep {
+    Requested,
+    Open,
+    Checking,
+    Ready(Box<VerifiedExchange>),
+}
+impl Login {
+    fn valid(&self, id: &str) -> bool {
+        self.pair.data.id == id && self.pair.data.expires > gw_session::now()
+    }
+
+    fn discard(self) {
+        if let LoginStep::Ready(confirmation) = self.step {
+            tauri::async_runtime::spawn(confirmation.discard());
+        }
+    }
 }
 impl Account {
     pub fn new(root: &Path, scope: &str) -> anyhow::Result<Self> {
@@ -60,7 +81,6 @@ pub async fn login_providers(account: State<'_, Account>) -> Reply<Vec<Provider>
 }
 #[tauri::command]
 pub async fn login(
-    app: AppHandle,
     account: State<'_, Account>,
     state: State<'_, std::sync::Arc<crate::model::Hub>>,
     provider: Provider,
@@ -70,43 +90,104 @@ pub async fn login(
     state.can_switch_account().map_err(error)?;
     let api = account.api.read().await.clone();
     let p = api.begin_account(provider, action).await.map_err(error)?;
-    app.opener()
-        .open_url(&p.data.url, None::<&str>)
-        .map_err(error)?;
     let display = p.data.clone();
-    *pending = Some(p);
+    if let Some(old) = pending.replace(Login {
+        pair: p,
+        step: LoginStep::Requested,
+    }) {
+        old.discard();
+    }
     Ok(display)
+}
+// Pair creation may take seconds. Never open a browser until the webview
+// confirms that the initiating dialog is still visible.
+#[tauri::command]
+pub async fn open_login(
+    app: AppHandle,
+    account: State<'_, Account>,
+    state: State<'_, std::sync::Arc<crate::model::Hub>>,
+    id: String,
+) -> Reply<()> {
+    let mut pending = account.pending.lock().await;
+    let login = pending
+        .as_mut()
+        .filter(|p| p.valid(&id) && matches!(p.step, LoginStep::Requested))
+        .ok_or("Срок подтверждения истёк.")?;
+    state.can_switch_account().map_err(error)?;
+    app.opener()
+        .open_url(&login.pair.data.url, None::<&str>)
+        .map_err(error)?;
+    login.step = LoginStep::Open;
+    Ok(())
 }
 #[tauri::command]
 pub async fn cancel_login(account: State<'_, Account>, id: String) -> Reply<()> {
     let mut pending = account.pending.lock().await;
-    if pending.as_ref().is_some_and(|p| p.data.id == id) {
-        *pending = None;
+    if let Some(login) = pending.take_if(|p| p.pair.data.id == id) {
+        login.discard();
     }
     Ok(())
 }
 #[tauri::command]
 pub async fn exchange(
+    state: State<'_, std::sync::Arc<crate::model::Hub>>,
+    account: State<'_, Account>,
+    id: String,
+) -> Reply<bool> {
+    let (api, pair) = {
+        let mut pending = account.pending.lock().await;
+        let login = pending
+            .as_mut()
+            .filter(|p| p.valid(&id) && matches!(p.step, LoginStep::Open))
+            .ok_or("Срок подтверждения истёк.")?;
+        let api = account.api.read().await.clone();
+        state.can_switch_account().map_err(error)?;
+        login.step = LoginStep::Checking;
+        (api, login.pair.clone())
+    };
+    // Neither account lock is held during the exchange or profile request.
+    let result = api.verify_exchange(&pair).await;
+    let mut pending = account.pending.lock().await;
+    let Some(login) = pending
+        .as_mut()
+        .filter(|p| p.valid(&id) && matches!(p.step, LoginStep::Checking))
+    else {
+        drop(pending);
+        if let Ok(Some(confirmation)) = result {
+            confirmation.discard().await;
+        }
+        return Err("Срок подтверждения истёк.".into());
+    };
+    login.step = LoginStep::Open;
+    if let Some(confirmation) = result.map_err(error)? {
+        login.step = LoginStep::Ready(Box::new(confirmation));
+        return Ok(true);
+    }
+    Ok(false)
+}
+#[tauri::command]
+pub async fn finish_login(
     app: AppHandle,
     state: State<'_, std::sync::Arc<crate::model::Hub>>,
     account: State<'_, Account>,
     id: String,
-) -> Reply<Option<Profile>> {
+) -> Reply<Profile> {
     let mut pending = account.pending.lock().await;
-    let p = pending
-        .as_ref()
-        .filter(|p| p.data.id == id && p.data.expires > gw_session::now())
-        .ok_or("Срок подтверждения истёк.")?;
     let mut current = account.api.write().await;
     state.can_switch_account().map_err(error)?;
-    let mut api = current.clone();
-    let profile = api.exchange(p).await.map_err(error)?;
-    if profile.is_some() {
-        if current.account_key() != api.account_key() {
-            state.account_changed(&app, api.account_key());
-        }
-        *current = api;
-        *pending = None;
+    let login = pending
+        .take_if(|p| p.valid(&id) && matches!(p.step, LoginStep::Ready(_)))
+        .ok_or("Срок подтверждения истёк.")?;
+    let LoginStep::Ready(mut confirmation) = login.step else {
+        return Err("Подтверждение не получено.".into());
+    };
+    let before = current.account_key();
+    let profile = confirmation.finish(&mut current, &id).map_err(|e| {
+        tauri::async_runtime::spawn(confirmation.discard());
+        error(e)
+    })?;
+    if before != current.account_key() {
+        state.account_changed(&app, current.account_key());
     }
     Ok(profile)
 }
@@ -116,8 +197,12 @@ pub async fn logout(
     state: State<'_, std::sync::Arc<crate::model::Hub>>,
     account: State<'_, Account>,
 ) -> Reply<()> {
-    *account.pending.lock().await = None;
+    let mut pending = account.pending.lock().await;
+    if let Some(login) = pending.take() {
+        login.discard();
+    }
     let mut api = account.api.write().await;
+    drop(pending);
     state.can_switch_account().map_err(error)?;
     let result = api.logout().await.map_err(error);
     if !api.logged_in() {

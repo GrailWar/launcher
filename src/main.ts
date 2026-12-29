@@ -3,7 +3,7 @@ import {accountPanel,confirmUnlink,connect,hasSteam,otherProvider} from './accou
 import {inPreview,library,mountLibrary,updateLibrary} from './library'
 import {current,fallback,hasSession,installation,reasonText,supports} from './project'
 import {downloads,receive,transfer} from './downloads'
-import {canJoin,selected,serverRow,serverList,feed,preferences,setTab,readSettings,consentText,diagnostics,report,discord,moduleList,type ModuleInfo,type Health,type Overview,type Info,type Progress,type Settings} from './views'
+import {canJoin,selected,serverRow,serverList,feed,preferences,setTab,changedModules,readSettings,consentText,diagnostics,report,discord,moduleList,type ModuleInfo,type Health,type Overview,type Info,type Progress,type Settings} from './views'
 import './launcher.css'
 
 let data:Overview
@@ -111,7 +111,7 @@ async function overview(){
     const updated=changed||before?.revision!==after?.revision||before?.state!==after?.state
     const settings=modal().className==='settings'
     const bound=settings||['diagnostics','pending','servers'].includes(modal().className)||
-      modal().querySelector('[data-action^="run/"],[data-action="accept"]')
+      modal().querySelector('[data-action^="run/"],[data-action="accept"],[data-action="send"]')
     const staleModules=settings&&$('#module-list').dataset.loaded&&(
       selected(data)?.id!==selected(next)?.id||selected(data)?.release!==selected(next)?.release||next.problem)
     if((updated&&bound)||staleModules){
@@ -151,18 +151,28 @@ async function overview(){
     }
   }
 }
-async function inspect(){
+async function inspect(showError=()=>true){
   const n=++probe
   if(!data||inPreview())return
   const projectId=data.project_id
   let result:Health
   try{result=await invoke<Health>('diagnostics',{extended:false,projectId})}
-  catch(e){if(n===probe&&projectId===data.project_id&&!inPreview())fail(e);return}
+  catch(e){if(n===probe&&projectId===data.project_id&&!inPreview()&&showError())fail(e);return}
   if(n!==probe||projectId!==data.project_id||inPreview())return
   local=result
   render()
+  return result
 }
-const accountLocked=()=>!!(data.busy||data.operation||data.menu||data.blocked||switching||pending)
+const accountLocked=()=>!!(!initialized||data.busy||data.operation||data.menu||data.blocked||switching||pending)
+function openAccount(){
+  const owner=profile
+  return accountPanel(owner,accountLocked(),current=>{
+    if(owner!==profile||accountLocked())return false
+    profile=current
+    profileButton(current)
+    return true
+  })
+}
 async function save(settings:Settings,moduleRevision?:string){
   const projectId=data.project_id
   await invoke('save',{settings,projectId,moduleRevision});await overview()
@@ -193,7 +203,7 @@ async function run(operation:string,accepted=false){
       await connect(p=>{void signedIn(p).then(()=>projectId===data.project_id?run(operation):undefined).catch(fail)})
       return
     }
-    if(!hasSteam(profile)){await accountPanel(profile,accountLocked());return}
+    if(!hasSteam(profile)){await openAccount();return}
     if(!data.settings.consent){
       authorizedIntent=operation
       intentProject=projectId
@@ -264,6 +274,7 @@ async function handle(id:string,node:HTMLElement){
       break
     }
     case 'logout':
+      if(accountLocked()||!profile)return
       hide()
       switching=true
       try{
@@ -277,7 +288,7 @@ async function handle(id:string,node:HTMLElement){
         await invoke('refresh').catch(fail);switching=false;await overview()
       }
       break
-    case 'account':await accountPanel(profile,accountLocked());break
+    case 'account':await openAccount();break
     case 'install':await run('install');break
     case 'play':await run('play');break
     case 'load-map':{
@@ -376,8 +387,37 @@ async function handle(id:string,node:HTMLElement){
       else toast('Настройки сохранены.')
       break
     }
-    case 'reset-steam':case 'choose':
-      await invoke('choose_steam',{reset:id==='reset-steam',projectId:data.project_id});await inspect();toast('Путь к игре проверен.');break
+    case 'reset-steam':case 'choose':{
+      const form=$('#preferences'),projectId=data.project_id
+      const visible=()=>form.isConnected&&modal().open&&data.project_id===projectId
+      if(changedModules(form).length){
+        $('#form-error',form).textContent='Сохраните или отмените выбор модулей перед сменой папки Steam.'
+        return
+      }
+      const controls=form.querySelectorAll<HTMLButtonElement>('[data-action="choose"],[data-action="reset-steam"],[data-action="save"],[data-tab="modules"]')
+      if([...controls].some(b=>b.disabled))return
+      for(const b of controls)b.disabled=true
+      modal().querySelector('#dialog-status')?.remove()
+      try{
+        if(!await invoke<boolean>('choose_steam',{reset:id==='reset-steam',projectId}))return
+        if(data.project_id!==projectId)return
+        if(visible()){
+          // A pending module reply belongs to the previously checked game.
+          const empty=document.createElement('div')
+          empty.id='module-list'
+          empty.textContent='Проверяем обновления…'
+          $('#module-list',form).replaceWith(empty)
+          $('#module-issue',form).textContent=''
+        }
+        const result=await inspect(visible)
+        if(result&&visible()){
+          if(result.game)toast('Путь к игре проверен.')
+          else toast('Проверьте установку Garry’s Mod и папку Steam.',true)
+        }
+      }catch(e){if(visible())fail(e)}
+      finally{for(const b of controls)b.disabled=false}
+      break
+    }
     case 'diagnostics':{
       if(!profile?.staff){
         const options=['restore','repair','clean','steam','upgrade']
@@ -400,10 +440,18 @@ async function handle(id:string,node:HTMLElement){
       break
     }
     case 'report':if(profile?.staff)report();break
-    case 'send':
+    case 'send':{
       if(!profile?.staff)return
-      await invoke('report',{code:$<HTMLSelectElement>('#issue').value})
-      hide();toast('Код ошибки передан на сайт.');break
+      const owner=profile,projectId=data.project_id
+      const visible=()=>node.isConnected&&modal().open&&owner===profile&&projectId===data.project_id
+      node.setAttribute('disabled','')
+      try{
+        await invoke('report',{code:$<HTMLSelectElement>('#issue').value})
+        if(visible()){hide();toast('Код ошибки передан на сайт.')}
+      }catch(e){if(visible())fail(e)}
+      finally{node.removeAttribute('disabled')}
+      break
+    }
   }
 }
 init(handle,()=>{if(data?.operation)toast('Лаунчер свёрнут до завершения операции.');return true})

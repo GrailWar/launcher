@@ -72,7 +72,7 @@ const errors:[RegExp,string][]=[
   [/назначени|подтверждённой игры|доступная игра изменилась/i,'Проверьте запись на игру и обновите список серверов.'],
   [/временно недоступ|не удалось загрузить/i,'Игровые ресурсы временно недоступны. Повторите загрузку позже.'],
   [/обновите|устаревш|подписи обновления/i,'Требуется обновление лаунчера.'],
-  [/не найден steam|не установлен в библиотек/i,'Проверьте установку Garry’s Mod и папку Steam в настройках.'],
+  [/не найден steam|не установлен в библиотек|папка steam изменилась/i,'Проверьте установку Garry’s Mod и папку Steam в настройках.'],
   [/подключени|связаться|истёк срок|допуск|сервер не найден|до входа/i,'Не удалось подключиться. Проверьте соединение и повторите вход.'],
   [/резервн|восстанов|поврежд/i,'Не удалось восстановить файлы. Закройте игру и повторите проверку.']
 ]
@@ -102,7 +102,7 @@ export const openPage=(kind:string,slug?:string)=>invoke<void>('page',{kind,slug
 export function init(handler:(action:string,node:HTMLElement)=>Promise<void>|void,closeTitle?:()=>boolean){
   document.body.insertAdjacentHTML('beforeend',`<dialog id="modal" aria-labelledby="modal-title"></dialog><div id="toast" role="status" hidden></div>`)
   modal().addEventListener('click',e=>{
-    if(e.target!==modal())return
+    if(e.target!==modal()||modal().querySelector('.modal-head [data-action="back"]:disabled'))return
     const r=modal().getBoundingClientRect()
     if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)hide()
   })

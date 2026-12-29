@@ -118,6 +118,7 @@ export function setTab(tab:string){
   $('#module-issue').hidden=tab!=='modules'
   $('.panes').scrollTop=0
 }
+export const changedModules=(form:HTMLElement)=>[...form.querySelectorAll<HTMLInputElement>('[data-module]:not(:disabled)')].filter(v=>v.checked!==v.defaultChecked)
 export function readSettings(original:Settings){
   const form=$<HTMLFormElement>('#preferences')
   const first=form.querySelector('input:invalid')
@@ -127,7 +128,7 @@ export function readSettings(original:Settings){
   const interval=n('interval_secs')
   if(interval>0&&interval<20){setTab('discord');$('#form-error').textContent='Укажите 0 или от 20 до 300 секунд.';return}
   const modules={...original.graphics.modules}
-  const changes=[...form.querySelectorAll<HTMLInputElement>('[data-module]:not(:disabled)')].filter(v=>v.checked!==v.defaultChecked)
+  const changes=changedModules(form)
   const issue=form.querySelector('#module-issue')?.textContent
   if(changes.length&&issue){setTab('modules');return}
   for(const field of changes)modules[field.dataset.module!]=field.checked
