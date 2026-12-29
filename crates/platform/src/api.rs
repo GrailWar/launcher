@@ -102,6 +102,7 @@ struct ServerList {
 
 pub enum PublicationRequest<'a> {
     Info,
+    Lookup,
     Catalog,
     Build,
     Candidate(&'a str),
@@ -561,6 +562,7 @@ impl Api {
                     ))
                     .await;
             }
+            PublicationRequest::Lookup => "publication".into(),
             PublicationRequest::Catalog => "catalogs".into(),
             PublicationRequest::Build => "builds".into(),
             PublicationRequest::Candidate(c) if channel_valid(c) => {
