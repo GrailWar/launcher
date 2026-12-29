@@ -12,6 +12,15 @@ let profile:Profile|null=null
 let pending=false,initialized=false,authorizedIntent='',intentProject=''
 let intentTarget:{server:string,event:number,project:string}|null=null
 const scheduled=new Map<string,string>()
+function releaseKey(settings=data.settings){
+  const s=selected(data)
+  return profile&&hasSteam(profile)&&s?.release
+    ?[profile.steam,s.release,settings.prelaunch&&canJoin(s)?'menu':'files'].join('/'):''
+}
+function reserveRelease(settings=data.settings){
+  const key=releaseKey(settings)
+  if(key)scheduled.set(data.project_id,key)
+}
 let snapshot=0,probe=0,navigating=false
 let ending:{projectId:string,operationId:string}|null=null
 let switching=false
@@ -97,6 +106,20 @@ async function overview(){
   next.project_id??='grailwar'
   const changed=next.project_id!==data?.project_id
   const wasPreview=inPreview()
+  if(data&&modal().open){
+    const before=current(data),after=current(next)
+    const updated=changed||before?.revision!==after?.revision||before?.state!==after?.state
+    const settings=modal().className==='settings'
+    const bound=settings||['diagnostics','pending','servers'].includes(modal().className)||
+      modal().querySelector('[data-action^="run/"],[data-action="accept"]')
+    const staleModules=settings&&$('#module-list').dataset.loaded&&(
+      selected(data)?.id!==selected(next)?.id||selected(data)?.release!==selected(next)?.release||next.problem)
+    if((updated&&bound)||staleModules){
+      hide()
+      modal().replaceChildren()
+      toast(settings?'Проект или состав модулей изменился. Откройте настройки ещё раз.':'Проект изменился. Повторите действие.')
+    }
+  }
   if(changed){
     local=undefined
     intentTarget=null
@@ -115,13 +138,12 @@ async function overview(){
   if(n!==snapshot)return
   if(modal().open){
     const type=modal().className
-    if(type==='servers')serverList(data)
+    if(type==='servers'&&!modal().querySelector('[aria-busy="true"]'))serverList(data)
     if(type==='news'||type==='patchnotes')feed(data,type)
   }
   if(initialized&&!inPreview()&&data.config&&!data.problem&&!locked()&&!data.busy&&!pending&&data.settings.auto_update&&!modal().open){
-    const s=selected(data)
-    const key=data.settings.consent&&profile&&hasSteam(profile)&&s?.release&&local?.game&&!local.resumable
-      ?[profile.steam,s.release,data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/')
+    const key=data.settings.consent&&profile&&local?.game&&!local.resumable
+      ?releaseKey()
       :data.config.updater&&local?.updater&&!local.resumable&&!profile?'launcher':''
     if(key&&scheduled.get(data.project_id)!==key){
       scheduled.set(data.project_id,key)
@@ -133,15 +155,17 @@ async function inspect(){
   const n=++probe
   if(!data||inPreview())return
   const projectId=data.project_id
-  const result=await invoke<Health>('diagnostics',{extended:false,projectId})
+  let result:Health
+  try{result=await invoke<Health>('diagnostics',{extended:false,projectId})}
+  catch(e){if(n===probe&&projectId===data.project_id&&!inPreview())fail(e);return}
   if(n!==probe||projectId!==data.project_id||inPreview())return
   local=result
   render()
 }
 const accountLocked=()=>!!(data.busy||data.operation||data.menu||data.blocked||switching||pending)
-async function save(settings:Settings){
+async function save(settings:Settings,moduleRevision?:string){
   const projectId=data.project_id
-  await invoke('save',{settings,projectId});await overview()
+  await invoke('save',{settings,projectId,moduleRevision});await overview()
   if(projectId!==data.project_id)throw Error('Проект изменился.')
 }
 async function signedIn(p:Profile,message='Вход выполнен.'){
@@ -185,8 +209,7 @@ async function run(operation:string,accepted=false){
     const msg=await invoke<string>('perform',{operation,projectId,target})
     if(projectId!==data.project_id)return
     if(msg)toast(msg)
-    const s=selected(data)
-    if(profile&&s&&(joining||['prelaunch','repair','install'].includes(operation)))scheduled.set(projectId,[profile.steam,s.release||'',data.settings.prelaunch&&canJoin(s)?'menu':'files'].join('/'))
+    if(joining||['prelaunch','repair','install'].includes(operation))reserveRelease()
   }catch(e){
     if(projectId===data.project_id&&(operation!=='auto'||profile)){
       const message=reasonText((e as {code?:string})?.code)
@@ -273,9 +296,21 @@ async function handle(id:string,node:HTMLElement){
     case 'join-help':
       if(data.connect&&data.activity==='connecting')show('Вход из меню',`<p>Подтвердите подключение в Steam. Если игра осталась в меню, закройте её и повторите вход.</p><p>Если допуск истёк, отмените вход и повторите попытку через лаунчер.</p>${action('back','Закрыть',undefined,'lite')}`,'compact')
       break
-    case 'accept':
-      if(intentProject!==data.project_id)return
-      await save({...data.settings,consent:true});hide();await run(authorizedIntent,true);break
+    case 'accept':{
+      if(intentProject!==data.project_id||!modal().open)return
+      const intent=authorizedIntent
+      // Saving consent publishes a new snapshot before the IPC reply. The
+      // explicit action owns this release even if the player closes the form.
+      reserveRelease()
+      node.setAttribute('disabled','')
+      try{await save({...data.settings,consent:true})}
+      catch(e){if(node.isConnected&&modal().open)fail(e);return}
+      finally{node.removeAttribute('disabled')}
+      if(!node.isConnected||!modal().open||intent!==authorizedIntent)return
+      hide()
+      await run(intent,true)
+      break
+    }
     case 'cancel-download':
       if(node.dataset.owner===data.operation?.project_id&&node.dataset.operation===data.operation?.operation_id)
         await invoke('cancel',{projectId:node.dataset.owner,operationId:node.dataset.operation})
@@ -302,7 +337,18 @@ async function handle(id:string,node:HTMLElement){
       confirmAction('Удалить файлы проекта',`Удалим установку «${current(data)?.name}» и отключим её автообновление. Настройки модулей, общий кеш и другие проекты сохранятся.`,'Удалить','run/remove','danger')
       break
     case 'servers':serverList(data);break
-    case 'select':await save({...data.settings,server:node.dataset.server!});hide();break
+    case 'select':{
+      const list=$('.modal-inner',modal())
+      list.setAttribute('aria-busy','true')
+      for(const row of list.querySelectorAll<HTMLButtonElement>('[data-server]'))row.disabled=true
+      try{
+        await save({...data.settings,server:node.dataset.server!})
+        if(list.isConnected&&modal().open)hide()
+      }catch(e){
+        if(list.isConnected&&modal().open){serverList(data);fail(e)}
+      }
+      break
+    }
     case 'news':case 'patchnotes':feed(data,id);break
     case 'reload':
       if(modal().className==='library')hide()
@@ -317,13 +363,15 @@ async function handle(id:string,node:HTMLElement){
       if(!s)return
       const changed=JSON.stringify(s.graphics)!==JSON.stringify(data.settings.graphics)
       const form=$('#preferences')
+      if(changed)reserveRelease(s)
       node.setAttribute('disabled','')
-      try{await save(s)}
+      try{await save(s,changed?$('#module-list',form).dataset.revision:undefined)}
       catch(e){
-        if(form.isConnected)$('#form-error',form).textContent=playerMessage(e)
+        if(form.isConnected&&modal().open)$('#form-error',form).textContent=playerMessage(e)
         return
       }finally{node.removeAttribute('disabled')}
-      if(form.isConnected)hide()
+      if(!form.isConnected||!modal().open)return
+      hide()
       if(changed)await run('install')
       else toast('Настройки сохранены.')
       break
@@ -339,11 +387,14 @@ async function handle(id:string,node:HTMLElement){
         break
       }
       show('Диагностика','<p>Проверяем Steam, пакеты и видеодрайвер…</p>','pending')
+      const progress=$('.modal-inner',modal()),projectId=data.project_id
+      const visible=()=>progress.isConnected&&modal().open&&profile?.staff&&projectId===data.project_id
       try{
-        const d=await invoke<Info>('diagnostics',{extended:true,projectId:data.project_id})
-        if(profile?.staff&&modal().open&&modal().className==='pending')diagnostics(data,d)
+        const d=await invoke<Info>('diagnostics',{extended:true,projectId})
+        if(visible())diagnostics(data,d)
       }catch(e){
-        if(modal().className==='pending')hide()
+        if(!visible())return
+        hide()
         fail(e)
       }
       break
@@ -382,11 +433,13 @@ async function showModules(){
   if(!selected(data)?.release){list.textContent='Игровые ресурсы пока недоступны.';return}
   list.dataset.loaded='pending'
   try{
-    const rows=await invoke<ModuleInfo[]>('modules',{projectId:data.project_id})
-    if(!list.isConnected)return
+    const {rows,revision}=await invoke<{rows:ModuleInfo[],revision:string}>('modules',{projectId:data.project_id})
+    if(!list.isConnected||!modal().open)return
     moduleList(list,rows,data.busy||!!data.blocked||data.menu||recovering())
+    list.dataset.revision=revision
     list.dataset.loaded='1'
   }catch{
+    if(!list.isConnected||!modal().open)return
     delete list.dataset.loaded
     list.textContent='Не удалось получить модули. Проверьте вход и подключение и откройте вкладку ещё раз.'
   }

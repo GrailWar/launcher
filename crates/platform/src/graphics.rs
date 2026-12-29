@@ -4,7 +4,7 @@ use gwp::{ComponentFile, Manifest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(from = "StoredGraphics")]
 pub struct Graphics {
     pub modules: BTreeMap<String, bool>,

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use gw_platform::{
     adapter::{self, RunningGame},
-    api::{Api, Bootstrap, ProjectDirectory, Server},
+    api::{Api, Bootstrap, ProjectCard, ProjectDirectory, Server},
     catalog::LEGACY_PROJECT,
     download::{Limits, Progress},
     graphics::{self, Graphics},
@@ -27,7 +27,7 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Notify, watch};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub server: String,
@@ -117,6 +117,89 @@ impl Feed {
             }
         }
         Some(b)
+    }
+}
+// Network, file and GPU checks can outlive a login or a change of server.
+// Compare the exact choice again under the library lock before committing it.
+struct ProjectView {
+    account: String,
+    card: ProjectCard,
+    settings: Settings,
+}
+impl ProjectView {
+    fn capture(l: &Library, id: &str) -> Result<Self> {
+        Ok(Self {
+            account: l.account.clone(),
+            card: l.require_selected(id)?.clone(),
+            settings: l.prefs(id),
+        })
+    }
+    fn check(&self, l: &Library) -> Result<()> {
+        ensure!(l.account == self.account, "Учётная запись изменилась.");
+        ensure!(
+            l.require_selected(&self.card.project_id)? == &self.card,
+            "Проект изменился. Откройте его ещё раз."
+        );
+        Ok(())
+    }
+    fn check_settings(&self, l: &Library) -> Result<()> {
+        self.check(l)?;
+        ensure!(
+            l.prefs(&self.card.project_id) == self.settings,
+            "Настройки изменились. Откройте их ещё раз."
+        );
+        Ok(())
+    }
+    fn feed(&self, l: &Library) -> Result<Bootstrap> {
+        self.check_settings(l)?;
+        let id = &self.card.project_id;
+        l.context(id)?;
+        l.feeds
+            .get(id)
+            .filter(|f| f.error.is_none())
+            .and_then(Feed::snapshot)
+            .context("Обновите список серверов.")
+    }
+    fn check_modules(&self, l: &Library, boot: &Bootstrap) -> Result<()> {
+        let current = self.feed(l)?;
+        let before = self.settings.select(boot).context("Выберите сервер.")?;
+        let now = self.settings.select(&current).context("Выберите сервер.")?;
+        ensure!(
+            now.id == before.id
+                && now.address == before.address
+                && now.channel == before.channel
+                && now.generation == before.generation
+                && current.gmod_builds == boot.gmod_builds
+                && current.disabled == boot.disabled
+                && current.maintenance == boot.maintenance,
+            "Состав модулей или сервер изменился. Откройте настройки ещё раз."
+        );
+        Ok(())
+    }
+    // Opening and saving a form are separate IPC calls. Bind the choices to
+    // the verified release and installation, without exposing local paths or
+    // the session to the webview. Player counts and seat changes are transient.
+    fn module_revision(
+        &self,
+        boot: &Bootstrap,
+        game: &steam::Game,
+        release: &str,
+    ) -> Result<String> {
+        let server = self.settings.select(boot).context("Выберите сервер.")?;
+        Ok(gwp::digest(serde_json::to_vec(&(
+            &self.account,
+            &self.card,
+            &self.settings,
+            (
+                &server.id,
+                &server.address,
+                &server.channel,
+                server.generation,
+            ),
+            (&boot.gmod_builds, &boot.disabled, boot.maintenance),
+            game,
+            release,
+        ))?))
     }
 }
 #[derive(Default, Serialize, Deserialize, Clone)]
@@ -235,16 +318,18 @@ impl Hub {
                 .and_then(Server::online);
         });
     }
-    fn prefs(&self, id: &str, new: Settings, previous: &Settings) -> Result<()> {
+    fn prefs(&self, view: &ProjectView, new: Settings, boot: Option<&Bootstrap>) -> Result<()> {
         new.validate()?;
         {
             let mut library = self.library.lock();
-            let s = library.prefs(id);
-            ensure!(
-                s.server == previous.server && s.graphics.modules == previous.graphics.modules,
-                "Настройки изменились. Откройте их ещё раз."
-            );
+            let id = view.card.project_id.as_str();
+            let s = &view.settings;
             let modules_changed = new.graphics.modules != s.graphics.modules;
+            if modules_changed {
+                view.check_modules(&library, boot.context("Откройте список модулей.")?)?;
+            } else {
+                view.check_settings(&library)?;
+            }
             ensure!(
                 !self.work.lock().snapshot().is_some_and(
                     |job| job.project_id == id && job.kind == crate::actions::Operation::Remove
@@ -609,26 +694,28 @@ pub async fn save(
     account: State<'_, Account>,
     project_id: String,
     settings: Settings,
+    module_revision: Option<String>,
 ) -> Reply<()> {
     settings.validate().map_err(error)?;
-    let previous = {
-        let l = state.library.lock();
-        l.require_selected(&project_id).map_err(error)?;
-        l.prefs(&project_id)
-    };
-    if settings.graphics.modules != previous.graphics.modules {
+    let view = ProjectView::capture(&state.library.lock(), &project_id).map_err(error)?;
+    let previous = &view.settings;
+    let boot = if settings.graphics.modules != previous.graphics.modules {
+        let expected = module_revision
+            .filter(|s| gwp::is_hash(s))
+            .ok_or("Состав модулей изменился. Откройте настройки ещё раз.")?;
         if state.work.lock().active() || adapter::game_running().map_err(error)? {
             return Err("Дождитесь завершения игры и обновления.".into());
         }
         if settings.server != previous.server {
             return Err("Сначала выберите сервер.".into());
         }
-        let (boot, mut m) = catalog(&state, &account, &project_id).await?;
-        let game = state.game(&project_id).map_err(error)?;
+        let api = account.api.read().await.clone();
+        let (boot, mut m, release) = catalog(&state, &api, &view).await?;
+        let hub = state.inner().clone();
         let prefs = settings.graphics.modules.clone();
         let original = previous.graphics.modules.clone();
-        let trust = account.api.read().await.trust.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+        let (verified, game) = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
+            let game = hub.game(&project_id)?;
             for id in original.keys().chain(prefs.keys()) {
                 ensure!(
                     original.get(id) == prefs.get(id)
@@ -637,17 +724,25 @@ pub async fn save(
                 );
             }
             m.select_modules(&prefs, Some(&game.build))?;
-            trust.package_keys(&m)?;
+            api.trust.package_keys(&m)?;
             graphics::select(&m, &boot, &game)?;
-            Ok(())
+            Ok((boot, game))
         })
         .await
         .map_err(error)?
         .map_err(error)?;
-    }
-    state
-        .prefs(&project_id, settings, &previous)
-        .map_err(error)?;
+        if view
+            .module_revision(&verified, &game, &release)
+            .map_err(error)?
+            != expected
+        {
+            return Err("Состав модулей изменился. Откройте настройки ещё раз.".into());
+        }
+        Some(verified)
+    } else {
+        None
+    };
+    state.prefs(&view, settings, boot.as_ref()).map_err(error)?;
     state.publish(&app);
     Ok(())
 }
@@ -658,7 +753,11 @@ pub async fn choose_steam(
     project_id: String,
     reset: bool,
 ) -> Reply<()> {
-    state.library.lock().context(&project_id).map_err(error)?;
+    let view = {
+        let l = state.library.lock();
+        l.context(&project_id).map_err(error)?;
+        ProjectView::capture(&l, &project_id).map_err(error)?
+    };
     let selection = if reset {
         None
     } else {
@@ -669,7 +768,7 @@ pub async fn choose_steam(
         Some(steam)
     };
     let library = state.library.lock();
-    library.require_selected(&project_id).map_err(error)?;
+    view.check(&library).map_err(error)?;
     let active = state.work.lock();
     if active.active()
         || state.running.lock().is_some()
@@ -693,18 +792,17 @@ pub async fn diagnostics(
     project_id: String,
     extended: bool,
 ) -> Reply<Value> {
-    state
-        .library
-        .lock()
-        .require_selected(&project_id)
-        .map_err(error)?;
+    let view = ProjectView::capture(&state.library.lock(), &project_id).map_err(error)?;
     let s = state.inner().clone();
     let api = account.api.read().await.clone();
+    if api.account_key() != view.account {
+        return Err("Учётная запись изменилась.".into());
+    }
     if extended && !api.me().await.map_err(error)?.staff {
         return Err("Недостаточно прав.".into());
     }
     let trust = api.trust;
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let game = s.game(&project_id);
         let version = projects::version(&s.root,&project_id);
         let issue = if version.is_err() {Some("Проверьте файлы проекта.")}
@@ -737,7 +835,11 @@ pub async fn diagnostics(
             "joins":{"normal":times.normal,"menu":times.menu,"map":times.map,"preparation":times.preparation}})
     })
     .await
-    .map_err(error)
+    .map_err(error)?;
+    if extended {
+        view.check(&state.library.lock()).map_err(error)?;
+    }
+    Ok(result)
 }
 #[tauri::command]
 pub async fn report(account: State<'_, Account>, code: String) -> Reply<()> {
@@ -776,34 +878,34 @@ pub async fn state_events(app: AppHandle, hub: Arc<Hub>) {
     }
 }
 
-async fn catalog(h: &Hub, account: &Account, id: &str) -> Reply<(Bootstrap, gwp::Manifest)> {
-    let api = account.api.read().await.clone();
-    if !api.steam_login() {
+async fn catalog(
+    h: &Hub,
+    api: &Api,
+    view: &ProjectView,
+) -> Reply<(Bootstrap, gwp::Manifest, String)> {
+    if !api.steam_login() || api.account_key() != view.account {
         return Err("Для Garry’s Mod войдите через Steam.".into());
     }
-    let (boot, settings) = {
-        let l = h.library.lock();
-        l.require_selected(id).map_err(error)?;
-        l.context(id).map_err(error)?;
-        if l.account != api.account_key() || l.feeds.get(id).is_none_or(|f| f.error.is_some()) {
+    let id = &view.card.project_id;
+    let boot = view.feed(&h.library.lock()).map_err(error)?;
+    let server = view.settings.select(&boot).ok_or("Выберите сервер.")?;
+    let (m, release) = if id != LEGACY_PROJECT {
+        let build = api.project_release(id, server).await.map_err(error)?;
+        (build.manifest().clone(), build.id().to_owned())
+    } else {
+        let (env, m) = api
+            .manifest(&server.channel)
+            .await
+            .map_err(error)?
+            .ok_or("Нет доступных модулей.")?;
+        if m.generation < server.generation {
             return Err("Обновите список серверов.".into());
         }
-        (l.feed(id).ok_or("Обновите список серверов.")?, l.prefs(id))
+        (m, env.signature)
     };
-    let server = settings.select(&boot).ok_or("Выберите сервер.")?;
-    if id != LEGACY_PROJECT {
-        let build = api.project_release(id, server).await.map_err(error)?;
-        return Ok((boot, build.manifest().clone()));
-    }
-    let (_, m) = api
-        .manifest(&server.channel)
-        .await
-        .map_err(error)?
-        .ok_or("Нет доступных модулей.")?;
-    if m.generation < server.generation {
-        return Err("Обновите список серверов.".into());
-    }
-    Ok((boot, m))
+    view.check_modules(&h.library.lock(), &boot)
+        .map_err(error)?;
+    Ok((boot, m, release))
 }
 #[tauri::command]
 pub async fn modules(
@@ -811,18 +913,19 @@ pub async fn modules(
     account: State<'_, Account>,
     project_id: String,
 ) -> Reply<Value> {
-    let (boot, m) = catalog(&state, &account, &project_id).await?;
+    let view = ProjectView::capture(&state.library.lock(), &project_id).map_err(error)?;
+    let api = account.api.read().await.clone();
+    let (boot, m, release) = catalog(&state, &api, &view).await?;
     let hub = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || -> Reply<Value> {
         let game = hub.game(&project_id).map_err(error)?;
+        let revision = view
+            .module_revision(&boot, &game, &release)
+            .map_err(error)?;
         let status = install::project_module_status(&hub.root, &project_id, &m).map_err(error)?;
         let hardware = graphics::hardware_support(&m);
-        let settings = {
-            let l = hub.library.lock();
-            l.require_selected(&project_id).map_err(error)?;
-            l.prefs(&project_id).graphics
-        };
-        Ok(Value::Array(
+        let settings = &view.settings.graphics;
+        let rows = Value::Array(
             m.packages
                 .iter()
                 .map(|p| {
@@ -843,7 +946,10 @@ pub async fn modules(
                 "dependencies":p.dependencies,"conflicts":meta.map(|x|&x.conflicts)})
                 })
                 .collect(),
-        ))
+        );
+        view.check_modules(&hub.library.lock(), &boot)
+            .map_err(error)?;
+        Ok(json!({"revision":revision, "rows":rows}))
     })
     .await
     .map_err(error)?
@@ -852,6 +958,136 @@ pub async fn modules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_module_decision_cannot_cross_accounts() -> Result<()> {
+        let root = std::env::temp_dir().join(gw_platform::identity::random_id());
+        std::fs::create_dir(&root)?;
+        let (hub, _view, _status) = Hub::create(root.clone(), "before".into())?;
+        hub.library
+            .lock()
+            .feeds
+            .insert(LEGACY_PROJECT.into(), example_feed());
+        let view = ProjectView::capture(&hub.library.lock(), LEGACY_PROJECT)?;
+        let boot = view.feed(&hub.library.lock())?;
+        let mut next = view.settings.clone();
+        next.graphics.modules.insert("music".into(), false);
+        // The module list was authorized for the previous Steam login.
+        // Both logins have the same default selection and preferences.
+        *hub.library.lock() = Library::new(&root, "after".into());
+        hub.library
+            .lock()
+            .feeds
+            .insert(LEGACY_PROJECT.into(), example_feed());
+        assert!(view.check_modules(&hub.library.lock(), &boot).is_err());
+        let result = hub.prefs(&view, next, Some(&boot));
+        let saved = root.join("settings.json").exists();
+        std::fs::remove_dir_all(root)?;
+        assert!(
+            result.is_err() && !saved,
+            "stale module selection was persisted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn module_form_matches_the_release_shown_before_save() -> Result<()> {
+        let home = std::env::temp_dir().join(gw_platform::identity::random_id());
+        let mut library = Library::new(&home, "alice".into());
+        let boot = example_feed().boot.unwrap();
+        let game = steam::Game {
+            steam: home.join("steam.exe"),
+            directory: home.join("game"),
+            build: "12345678".into(),
+            branch: "public".into(),
+            display: Default::default(),
+        };
+        let form = |l: &Library, b: &Bootstrap, g: &steam::Game, release: &str| {
+            ProjectView::capture(l, LEGACY_PROJECT)?.module_revision(b, g, release)
+        };
+        let initial = form(&library, &boot, &game, "release-1")?;
+        assert!(gwp::is_hash(&initial));
+        let mut refresh = boot.clone();
+        refresh.servers[0].players = Some(42);
+        assert_eq!(form(&library, &refresh, &game, "release-1")?, initial);
+        assert_ne!(form(&library, &boot, &game, "release-2")?, initial);
+        refresh.disabled = None;
+        assert_ne!(form(&library, &refresh, &game, "release-1")?, initial);
+        let mut updated = game.clone();
+        updated.build = "98765432".into();
+        assert_ne!(form(&library, &boot, &updated, "release-1")?, initial);
+        library.account = "bob".into();
+        assert_ne!(form(&library, &boot, &game, "release-1")?, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn module_settings_follow_the_verified_card_server_and_policy() -> Result<()> {
+        let root = std::env::temp_dir().join(gw_platform::identity::random_id());
+        std::fs::create_dir(&root)?;
+        let (hub, _view, _status) = Hub::create(root.clone(), "player".into())?;
+        let mut directory = ProjectDirectory::legacy();
+        let mut card = directory.projects[0].clone();
+        card.project_id = "amber".into();
+        card.capabilities = vec!["assignment".into()];
+        directory.projects.push(card);
+        let view = {
+            let mut l = hub.library.lock();
+            l.replace(&root, directory.clone());
+            l.select(&root, "amber")?;
+            l.feeds.insert("amber".into(), example_feed());
+            ProjectView::capture(&l, "amber")?
+        };
+        let boot = view.feed(&hub.library.lock())?;
+        let mut next = view.settings.clone();
+        next.graphics.modules.insert("music".into(), false);
+        let path = root.join("projects/amber/settings.json");
+        let stale = || {
+            assert!(view.check_modules(&hub.library.lock(), &boot).is_err());
+            assert!(hub.prefs(&view, next.clone(), Some(&boot)).is_err());
+            assert!(!path.exists());
+        };
+        hub.library.lock().select(&root, LEGACY_PROJECT)?;
+        stale();
+        hub.library.lock().select(&root, "amber")?;
+        let mut edited = directory.clone();
+        edited.projects[1].revision += 1;
+        hub.library.lock().replace(&root, edited);
+        hub.library
+            .lock()
+            .feeds
+            .insert("amber".into(), example_feed());
+        stale();
+        hub.library.lock().replace(&root, directory);
+        for change in 0..8 {
+            let mut feed = example_feed();
+            let b = feed.boot.as_mut().unwrap();
+            match change {
+                0 => b.servers[0].generation += 1,
+                1 => b.servers[0].channel = "testing".into(),
+                2 => b.servers[0].id = "b".into(),
+                3 => b.servers[0].address = "127.0.0.1:27016".into(),
+                4 => b.gmod_builds = None,
+                5 => b.disabled = Some(vec!["music".into()]),
+                6 => b.servers.clear(),
+                _ => feed.error = Some("unavailable".into()),
+            }
+            hub.library.lock().feeds.insert("amber".into(), feed);
+            stale();
+        }
+        let mut fresh = example_feed();
+        fresh.boot.as_mut().unwrap().servers[0].players = Some(7);
+        hub.library.lock().feeds.insert("amber".into(), fresh);
+        view.check_modules(&hub.library.lock(), &boot)?;
+        assert!(hub.prefs(&view, next.clone(), None).is_err());
+        hub.prefs(&view, next.clone(), Some(&boot))?;
+        assert!(path.exists());
+        assert!(hub.prefs(&view, view.settings.clone(), None).is_err());
+        assert!(hub.library.lock().prefs("amber") == next);
+        assert!(!root.join("settings.json").exists());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn snapshot_tracks_the_job_while_navigation_changes() -> Result<()> {
@@ -897,8 +1133,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn player_overview_only_exposes_ui_fields_and_expires_permissions() {
+    fn example_feed() -> Feed {
         let boot = Bootstrap {
             protocol: 1,
             maintenance: false,
@@ -916,11 +1151,16 @@ mod tests {
                 .unwrap(),
             ],
         };
-        let mut feed = Feed {
+        Feed {
             boot: Some(boot),
             checked: Some(Instant::now()),
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn player_overview_only_exposes_ui_fields_and_expires_permissions() {
+        let mut feed = example_feed();
         let view = player_config(feed.snapshot().unwrap());
         assert_eq!(view["updater"], true);
         assert_eq!(view["servers"][0]["release"], "production:3");

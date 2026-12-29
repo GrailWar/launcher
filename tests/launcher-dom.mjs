@@ -24,6 +24,12 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   const calls=[],events={},callbacks=[]
   const catalog=[moduleRow('base',{required:true,enabled:true}),moduleRow('extra',{dependencies:['base']})]
   const errors={}
+  const waits=new Map()
+  function defer(cmd){
+    let release
+    waits.set(cmd,new Promise(resolve=>{release=resolve}))
+    return async()=>{waits.delete(cmd);release();await tick()}
+  }
   const first=server('A'),second={...server('B'),play}
   const model={project_id:'grailwar',projects:library(),operation:null,recovery:'idle',settings:{server:'A',auto_update,minimize:true,consent,display:'default',graphics:{modules:{}},limits:{connections:3,kib_per_sec:0},cache_mib:32,discord:true,interval_secs:0},
     config:{servers:[first,second],news:[],discord:{interval_secs:45},maintenance:false,updater:false},
@@ -41,6 +47,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
     transformCallback(fn){return callbacks.push(fn)-1},
     invoke:async(cmd,args={})=>{
       calls.push({cmd,args})
+      if(waits.has(cmd))await waits.get(cmd)
       if(errors[cmd])throw Error(errors[cmd])
       switch(cmd){
         case 'plugin:event|listen':events[args.event]=callbacks[args.handler];return 1
@@ -66,7 +73,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
           model.settings=prefs.get(args.projectId)||{...model.settings,graphics:{modules:{}},auto_update:false}
           return
         case 'cancel':case 'enter_map':return
-        case 'modules':return catalog.map(m=>({...m,enabled:m.required||(model.settings.graphics.modules[m.id]??m.enabled)}))
+        case 'modules':return {revision:'c'.repeat(64),rows:catalog.map(m=>({...m,enabled:m.required||(model.settings.graphics.modules[m.id]??m.enabled)}))}
         case 'diagnostics':return args.extended?{
           game:{build:'12345',branch:'public'},installed:[4,'production'],release_keys:1,package_keys:2,updater:false,
           timings:[['Загрузка',10]],joins:{normal:1000,menu:800,map:300,preparation:1200},
@@ -102,7 +109,7 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   }
   const progress=async payload=>{events.progress({payload});await tick()}
   const approve=async p=>{account.result=p;assert(approvals.length);approvals.shift()();await tick()}
-  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health,account,approve}
+  return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors,progress,health,account,approve,defer}
 }
 {
   const f=await fixture(null,seat,true,true)
@@ -394,6 +401,36 @@ for(const grant of [seat,{kind:'gm',event:0},{kind:'admin',event:0}]){
 }
 {
   const f=await fixture(user,seat)
+  f.first.play={...seat,event:8}
+  await f.update()
+  await f.click('servers')
+  const release=f.defer('save')
+  f.d.querySelector('[data-server="B"]').click()
+  await tick()
+  if(f.d.querySelector('dialog').open)await f.click('back')
+  await f.click('settings')
+  await release()
+  assert(f.d.querySelector('dialog').open&&f.d.querySelector('#preferences'),'Late server selection dismissed the settings')
+  assert.equal(f.model.settings.server,'B')
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.first.play={...seat,event:8}
+  await f.update()
+  await f.click('servers')
+  const release=f.defer('save')
+  f.d.querySelector('[data-server="B"]').click()
+  await f.update()
+  assert([...f.d.querySelectorAll('[data-server]')].every(row=>row.disabled))
+  await release()
+  assert(!f.d.querySelector('dialog').open)
+  await f.click('play')
+  assert.equal(f.runs()[0].target.server,'B')
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
   await f.click('prelaunch')
   assert.match(f.d.querySelector('#modal').textContent,/Workshop/)
   assert.equal(f.runs().length,0)
@@ -424,6 +461,42 @@ stale.second.play={...seat,event:8};await stale.update()
 await stale.click('accept')
 assert.equal(stale.runs().length,0)
 stale.finish()
+{
+  const f=await fixture(user,seat,false)
+  await f.click('play')
+  const release=f.defer('save')
+  await f.click('accept')
+  await f.click('back')
+  await f.click('settings')
+  await release()
+  assert(!f.runs().length,'Late consent started a cancelled game')
+  assert(f.d.querySelector('dialog').open&&f.d.querySelector('#preferences'),'Late consent dismissed another window')
+  f.finish()
+}
+for(const prelaunch of [false,true]){
+  const f=await fixture(user,seat,false,true)
+  f.model.settings.prelaunch=prelaunch
+  await f.update()
+  await f.click('play')
+  const release=f.defer('save')
+  await f.click('accept')
+  await f.click('back')
+  await release()
+  await f.update()
+  assert(!f.runs().length,'Automatic update resumed a cancelled action')
+  f.second.release='production:5'
+  await f.update()
+  assert.deepEqual(f.runs().map(x=>x.operation),['auto'])
+  f.finish()
+}
+{
+  const f=await fixture(user,seat,false,true)
+  await f.click('play')
+  await f.click('accept')
+  await f.update()
+  assert.deepEqual(f.runs().map(x=>x.operation),['play'],'Consent must start the selected game exactly once')
+  f.finish()
+}
 const auto=await fixture(user,seat,true,true)
 await auto.update();await auto.update()
 assert.equal(auto.runs().length,1)
@@ -431,6 +504,87 @@ auto.second.release='production:5';await auto.update()
 assert.equal(auto.runs().length,2)
 assert(auto.runs().every(x=>x.operation==='auto'))
 auto.finish()
+
+{
+  const f=await fixture(user,seat)
+  const dialog=f.d.querySelector('dialog')
+  const release=f.defer('modules')
+  const field=await f.modules()
+  assert(!field('extra'))
+  f.second.release='production:5'
+  await f.update()
+  await release()
+  assert(!dialog.open&&!field('extra'),'Old module list survived a new generation')
+  const refreshed=await f.modules()
+  refreshed('extra').click()
+  f.second.players=2
+  await f.update()
+  assert(dialog.open&&refreshed('extra').checked,'Online refresh discarded unsaved choices')
+  f.first.play=seat
+  await f.update()
+  assert(!dialog.open&&!refreshed('extra'),'Module choices were reused on another server')
+  await f.modules()
+  f.model.projects[0].revision++
+  await f.update()
+  assert(!dialog.open&&!refreshed('extra'),'Project revision did not invalidate open settings')
+  assert(!f.calls.some(c=>c.cmd==='save')&&!f.runs().length)
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  const release=f.defer('modules')
+  const field=await f.modules()
+  await f.click('back')
+  await release()
+  assert(!field('extra'),'A closed window received private module details')
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  const field=await f.modules()
+  field('extra').click()
+  const release=f.defer('save')
+  await f.click('save')
+  await f.click('back')
+  await release()
+  assert(!f.runs().length,'Late save started an installation after closing settings')
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  const field=await f.modules()
+  field('extra').click()
+  f.d.querySelector('[name="auto_update"]').checked=true
+  f.d.querySelector('[name="prelaunch"]').checked=true
+  const release=f.defer('save')
+  await f.click('save')
+  await f.click('back')
+  await release()
+  await f.update()
+  assert(!f.runs().length,'A dismissed module change scheduled an automatic prelaunch')
+  f.finish()
+}
+{
+  const f=await fixture({...user,staff:true},seat)
+  const release=f.defer('diagnostics')
+  await f.click('diagnostics')
+  await f.click('back')
+  f.errors.diagnostics='Недостаточно прав.'
+  await release()
+  assert(f.d.querySelector('#toast').hidden,'A dismissed diagnostic reported a stale error')
+  f.finish()
+}
+{
+  const f=await fixture({...user,staff:true},seat)
+  const release=f.defer('diagnostics')
+  await f.click('diagnostics')
+  f.model.projects[0].revision++
+  await f.update()
+  await release()
+  assert(!f.d.querySelector('dialog').open,'A previous project revision retained the diagnostic')
+  assert(!f.d.body.textContent.includes('Video <device>'))
+  f.finish()
+}
 
 {
   const f=await fixture(user,seat)
@@ -445,6 +599,7 @@ auto.finish()
   assert(!extra.checked&&!extra.disabled)
   extra.click()
   await f.click('save')
+  assert.equal(f.calls.find(c=>c.cmd==='save').args.moduleRevision,'c'.repeat(64))
   assert.equal(f.model.settings.graphics.modules.extra,true)
   assert(f.runs().some(x=>x.operation==='install'))
   f.second.release='production:5'

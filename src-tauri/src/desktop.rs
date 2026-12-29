@@ -47,7 +47,11 @@ pub async fn profile(account: State<'_, Account>) -> Reply<Option<Profile>> {
     if !api.logged_in() {
         return Ok(None);
     }
-    api.me().await.map(Some).map_err(error)
+    let profile = api.me().await.map_err(error)?;
+    if account.api.read().await.account_key() != api.account_key() {
+        return Err("Учётная запись изменилась.".into());
+    }
+    Ok(Some(profile))
 }
 #[tauri::command]
 pub async fn login_providers(account: State<'_, Account>) -> Reply<Vec<Provider>> {
