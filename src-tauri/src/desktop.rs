@@ -5,6 +5,7 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 pub type Reply<T> = Result<T, String>;
 pub fn error(e: impl std::fmt::Display) -> String {
@@ -12,7 +13,20 @@ pub fn error(e: impl std::fmt::Display) -> String {
 }
 pub struct Account {
     pub api: RwLock<Api>,
-    pending: Mutex<Option<Login>>,
+    pending: Mutex<LoginAttempts>,
+}
+#[derive(Default)]
+struct LoginAttempts {
+    pairing: CancellationToken,
+    login: Option<Login>,
+}
+impl LoginAttempts {
+    fn clear(&mut self) {
+        self.pairing.cancel();
+        if let Some(login) = self.login.take() {
+            login.discard();
+        }
+    }
 }
 struct Login {
     pair: Pending,
@@ -39,7 +53,7 @@ impl Account {
     pub fn new(root: &Path, scope: &str) -> anyhow::Result<Self> {
         Ok(Self {
             api: RwLock::new(Api::new(root, scope)?),
-            pending: Mutex::new(None),
+            pending: Mutex::default(),
         })
     }
 }
@@ -86,17 +100,38 @@ pub async fn login(
     provider: Provider,
     action: AccountAction,
 ) -> Reply<Pairing> {
-    let mut pending = account.pending.lock().await;
     state.can_switch_account().map_err(error)?;
-    let api = account.api.read().await.clone();
-    let p = api.begin_account(provider, action).await.map_err(error)?;
+    request_login(&account.pending, async {
+        let api = account.api.read().await.clone();
+        api.begin_account(provider, action).await.map_err(error)
+    })
+    .await
+}
+async fn request_login(
+    attempts: &Mutex<LoginAttempts>,
+    request: impl Future<Output = Reply<Pending>>,
+) -> Reply<Pairing> {
+    // A pairing request has no server ID yet. Supersede it on the next
+    // attempt or logout, without holding the account lock over the network.
+    let pairing = {
+        let mut pending = attempts.lock().await;
+        pending.clear();
+        pending.pairing = CancellationToken::new();
+        pending.pairing.clone()
+    };
+    let p = tokio::select! {
+        result = request => result?,
+        _ = pairing.cancelled() => return Err("Вход отменён.".into()),
+    };
+    let mut pending = attempts.lock().await;
+    if pairing.is_cancelled() {
+        return Err("Вход отменён.".into());
+    }
     let display = p.data.clone();
-    if let Some(old) = pending.replace(Login {
+    pending.login = Some(Login {
         pair: p,
         step: LoginStep::Requested,
-    }) {
-        old.discard();
-    }
+    });
     Ok(display)
 }
 // Pair creation may take seconds. Never open a browser until the webview
@@ -110,6 +145,7 @@ pub async fn open_login(
 ) -> Reply<()> {
     let mut pending = account.pending.lock().await;
     let login = pending
+        .login
         .as_mut()
         .filter(|p| p.valid(&id) && matches!(p.step, LoginStep::Requested))
         .ok_or("Срок подтверждения истёк.")?;
@@ -123,7 +159,7 @@ pub async fn open_login(
 #[tauri::command]
 pub async fn cancel_login(account: State<'_, Account>, id: String) -> Reply<()> {
     let mut pending = account.pending.lock().await;
-    if let Some(login) = pending.take_if(|p| p.pair.data.id == id) {
+    if let Some(login) = pending.login.take_if(|p| p.pair.data.id == id) {
         login.discard();
     }
     Ok(())
@@ -137,6 +173,7 @@ pub async fn exchange(
     let (api, pair) = {
         let mut pending = account.pending.lock().await;
         let login = pending
+            .login
             .as_mut()
             .filter(|p| p.valid(&id) && matches!(p.step, LoginStep::Open))
             .ok_or("Срок подтверждения истёк.")?;
@@ -149,6 +186,7 @@ pub async fn exchange(
     let result = api.verify_exchange(&pair).await;
     let mut pending = account.pending.lock().await;
     let Some(login) = pending
+        .login
         .as_mut()
         .filter(|p| p.valid(&id) && matches!(p.step, LoginStep::Checking))
     else {
@@ -176,6 +214,7 @@ pub async fn finish_login(
     let mut current = account.api.write().await;
     state.can_switch_account().map_err(error)?;
     let login = pending
+        .login
         .take_if(|p| p.valid(&id) && matches!(p.step, LoginStep::Ready(_)))
         .ok_or("Срок подтверждения истёк.")?;
     let LoginStep::Ready(mut confirmation) = login.step else {
@@ -198,9 +237,7 @@ pub async fn logout(
     account: State<'_, Account>,
 ) -> Reply<()> {
     let mut pending = account.pending.lock().await;
-    if let Some(login) = pending.take() {
-        login.discard();
-    }
+    pending.clear();
     let mut api = account.api.write().await;
     drop(pending);
     state.can_switch_account().map_err(error)?;
@@ -240,4 +277,41 @@ pub async fn page(
         url.push_str(&s);
     }
     app.opener().open_url(url, None::<&str>).map_err(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_pairing_does_not_block_logout_or_a_new_login() {
+        let pending = Mutex::default();
+        let first = request_login(&pending, std::future::pending());
+        tokio::pin!(first);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("a stalled request returned"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(pending.try_lock().is_ok(), "pairing blocked logout");
+        let next = request_login(&pending, async { Err("second attempt".into()) });
+        assert_eq!(next.await.err().as_deref(), Some("second attempt"));
+        tokio::select! {
+            biased;
+            result = &mut first => assert!(result.is_err()),
+            _ = std::future::ready(()) => panic!("previous pairing still active"),
+        }
+        let third = request_login(&pending, std::future::pending());
+        tokio::pin!(third);
+        tokio::select! {
+            biased;
+            _ = &mut third => panic!("a stalled request returned"),
+            _ = std::future::ready(()) => pending.try_lock().unwrap().clear(),
+        }
+        tokio::select! {
+            biased;
+            result = &mut third => assert!(result.is_err()),
+            _ = std::future::ready(()) => panic!("logout did not stop pairing"),
+        }
+    }
 }
