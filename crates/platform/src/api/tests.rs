@@ -38,6 +38,27 @@ impl Site {
         tag: Option<&str>,
         body: &[u8],
     ) -> Result<()> {
+        let etag = tag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
+        self.serve(path, condition, status, &etag, body).await
+    }
+
+    async fn compressed(&self, path: &str, body: &[u8]) -> Result<()> {
+        let compressed = zstd::stream::encode_all(body, 1)?;
+        let fields = format!(
+            "Content-Encoding: zstd\r\nETag: \"{}-zstd\"\r\n",
+            digest(body)
+        );
+        self.serve(path, None, 200, &fields, &compressed).await
+    }
+
+    async fn serve(
+        &self,
+        path: &str,
+        condition: Option<&str>,
+        status: u16,
+        fields: &str,
+        body: &[u8],
+    ) -> Result<()> {
         let (mut socket, _) = timeout(Duration::from_secs(5), self.0.accept()).await??;
         let mut lines = BufReader::new(&mut socket).lines();
         assert_eq!(
@@ -45,6 +66,7 @@ impl Site {
             format!("GET {path} HTTP/1.1")
         );
         let mut validator = None;
+        let mut encoding = None;
         let mut authenticated = false;
         while let Some(line) = lines.next_line().await? {
             if line.is_empty() {
@@ -54,21 +76,112 @@ impl Site {
             if name.eq_ignore_ascii_case("if-none-match") {
                 assert!(validator.replace(value.to_owned()).is_none());
             }
+            if name.eq_ignore_ascii_case("accept-encoding") {
+                assert!(encoding.replace(value.to_owned()).is_none());
+            }
             if name.eq_ignore_ascii_case("authorization") {
                 authenticated = value.strip_prefix("Bearer ").is_some_and(gwp::is_hash);
             }
         }
         assert!(authenticated);
         assert_eq!(validator.as_deref(), condition);
-        let etag = tag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
-        let headers = format!(
-            "HTTP/1.1 {status} Test\r\n{etag}Connection: close\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
+        let full =
+            condition.is_none() && (path.contains("/manifest?") || path.contains("/catalogs/"));
+        assert_eq!(encoding.as_deref(), full.then_some("zstd"), "{path}");
+        let headers = format!("HTTP/1.1 {status} Test\r\n{fields}Connection: close\r\n");
         socket.write_all(headers.as_bytes()).await?;
-        socket.write_all(body).await?;
+        if fields.contains("Content-Encoding:") {
+            socket
+                .write_all(b"Transfer-Encoding: chunked\r\n\r\n")
+                .await?;
+            // Split the frame header and the end marker across HTTP chunks.
+            for chunk in body.chunks(3) {
+                socket
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await?;
+                socket.write_all(chunk).await?;
+                socket.write_all(b"\r\n").await?;
+            }
+            socket.write_all(b"0\r\n\r\n").await?;
+        } else {
+            socket
+                .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                .await?;
+            socket.write_all(body).await?;
+        }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn metadata_bounds_wire_output_and_window() -> Result<()> {
+    use std::io::Write;
+    let temp = tempfile::tempdir()?;
+    let (site, api) = Site::local(temp.path()).await?;
+    let path = "/api/v1/client/manifest?channel=testing";
+    let read = async |fields: &str, body: &[u8], limit| -> Result<_> {
+        let request = api
+            .get("manifest")
+            .query(&[("channel", "testing")])
+            .header("Accept-Encoding", "zstd")
+            .send();
+        let (response, served) = tokio::join!(request, site.serve(path, None, 200, fields, body));
+        served?;
+        releases::metadata(response?, limit).await
+    };
+    let fields = "Content-Encoding: Zstd\r\n";
+    let plain = vec![b'x'; (3 << 17) + 99];
+    let packed = zstd::stream::encode_all(plain.as_slice(), 1)?;
+    let n = plain.len();
+    assert_eq!(read(fields, &packed, n).await?, plain);
+    assert!(read(fields, &packed, n - 1).await.is_err());
+    assert!(read(fields, &packed[..packed.len() - 1], n).await.is_err());
+    let tiny = zstd::stream::encode_all(&b"x"[..], 1)?;
+    assert!(read(fields, &tiny, 1).await.is_err());
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1)?;
+    encoder.window_log(24)?;
+    encoder.write_all(&plain)?;
+    let wide = encoder.finish()?;
+    assert_eq!(zstd::stream::decode_all(wide.as_slice())?, plain);
+    assert!(read(fields, &wide, n).await.is_err());
+    for bad in [
+        "Content-Encoding: gzip\r\n",
+        "Content-Encoding: zstd, zstd\r\n",
+        "Content-Encoding: zstd\r\nContent-Encoding: identity\r\n",
+    ] {
+        assert!(read(bad, &packed, n).await.is_err());
+    }
+    let mut more = packed.clone();
+    more.extend_from_slice(&tiny);
+    assert!(read(fields, &more, n).await.is_err());
+    more.truncate(packed.len() + 1);
+    assert!(read(fields, &more, n).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_manifest_over_zstd() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (site, mut api) = Site::local(temp.path()).await?;
+    let key = gwp::public(include_str!("../../../gwp/vectors/v1/sign.pub"))?;
+    api.trust.manifest_keys = vec![hex::encode(key.as_bytes())];
+    let raw = include_bytes!("../../../gwp/vectors/v1/raw.envelope.json");
+    let path = "/api/v1/client/manifest?channel=development";
+    let request = || api.manifest("development");
+    let (response, served) = tokio::join!(request(), site.compressed(path, raw));
+    served?;
+    assert_eq!(response?.unwrap().1.generation, 1);
+    let mut invalid: Envelope = serde_json::from_slice(raw)?;
+    invalid.signature = "00".repeat(64);
+    let bad = serde_json::to_vec(&invalid)?;
+    let (response, served) = tokio::join!(request(), site.compressed(path, &bad));
+    served?;
+    assert!(response.is_err());
+    // A server without compression still returns the signed body.
+    let (response, served) = tokio::join!(request(), site.reply(path, None, 200, None, raw));
+    served?;
+    assert_eq!(response?.unwrap().1.generation, 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -262,8 +375,8 @@ async fn web_release_revalidation() -> Result<()> {
     let (response, served) = tokio::join!(api.project_release("demo-world", &server), async {
         site.reply(&current, None, 200, Some(&tag), &assignment)
             .await?;
-        site.reply(&manifest, None, 200, None, runtime).await?;
-        site.reply(&descriptor, None, 200, None, &catalog).await
+        site.compressed(&manifest, runtime).await?;
+        site.compressed(&descriptor, &catalog).await
     });
     served?;
     assert_eq!(response?.runtime_bytes(), runtime);

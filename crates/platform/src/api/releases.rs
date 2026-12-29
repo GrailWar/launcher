@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header};
 use std::{io::Read, path::Path, sync::Arc};
 use url::Url;
+use zstd::stream::raw::{DParameter, Decoder, Operation};
 
 // Only the latest assignment (at most 2 MiB) is retained in memory. An
 // authenticated GET is still required on every visit, including after repair.
@@ -30,6 +31,63 @@ pub(super) fn etag(response: &Response) -> Option<&str> {
     let tag = values.next()?.to_str().ok()?;
     let hash = tag.strip_prefix('"')?.strip_suffix('"')?;
     (values.next().is_none() && gwp::is_hash(hash)).then_some(tag)
+}
+
+// Caddy can encode full manifests and catalogs. Conditional requests keep
+// their original strong validators; never negotiate this on secrets or GWP.
+fn full_document(request: RequestBuilder) -> RequestBuilder {
+    request.header(header::ACCEPT_ENCODING, "zstd")
+}
+
+pub(super) async fn metadata(mut response: Response, max: usize) -> Result<Vec<u8>> {
+    if !response.status().is_success() {
+        return checked(response, max).await;
+    }
+    let mut encodings = response.headers().get_all(header::CONTENT_ENCODING).iter();
+    let encoding = encodings
+        .next()
+        .map(|v| v.as_bytes())
+        .unwrap_or(b"identity");
+    ensure!(encodings.next().is_none(), "Неоднозначное сжатие ответа.");
+    if encoding.eq_ignore_ascii_case(b"identity") {
+        return checked(response, max).await;
+    }
+    ensure!(
+        encoding.eq_ignore_ascii_case(b"zstd"),
+        "Неизвестное сжатие ответа."
+    );
+    // Bound the window (8 MiB), network input and decoded output separately.
+    // Do not allocate based on an untrusted frame size or retain a second copy.
+    let mut decoder = Decoder::new()?;
+    decoder.set_parameter(DParameter::WindowLogMax(23))?;
+    let mut block = vec![0; 128 << 10];
+    let mut body = Vec::new();
+    let mut remaining = max;
+    let mut complete = false;
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(chunk.len() <= remaining, "Ответ сервера слишком большой.");
+        remaining -= chunk.len();
+        let mut input = chunk.as_ref();
+        while !input.is_empty() {
+            let step = decoder.run_on_buffers(input, &mut block)?;
+            ensure!(
+                step.bytes_read != 0 || step.bytes_written != 0,
+                "Ошибка распаковки."
+            );
+            ensure!(
+                step.bytes_written <= max - body.len(),
+                "Ответ сервера слишком большой."
+            );
+            body.extend_from_slice(&block[..step.bytes_written]);
+            input = &input[step.bytes_read..];
+            complete = step.remaining == 0;
+            if step.bytes_written == block.len() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    ensure!(complete, "Неполный сжатый ответ сервера.");
+    Ok(body)
 }
 
 impl Api {
@@ -106,7 +164,13 @@ impl Api {
         let downloaded = cached.is_none();
         let raw = match cached {
             Some(raw) => raw,
-            None => checked(get("manifest").send().await?, 2 * gwp::MAX_MANIFEST).await?,
+            None => {
+                metadata(
+                    full_document(get("manifest")).send().await?,
+                    2 * gwp::MAX_MANIFEST,
+                )
+                .await?
+            }
         };
         let build = assignment.bind(&self.trust, raw)?;
         for (i, r) in build.assignment.catalog_refs.iter().enumerate() {
@@ -118,8 +182,10 @@ impl Api {
             {
                 continue;
             }
-            let bytes = checked(
-                get(&format!("catalogs/{catalog}")).send().await?,
+            let bytes = metadata(
+                full_document(get(&format!("catalogs/{catalog}")))
+                    .send()
+                    .await?,
                 2 * gwp::MAX_CATALOG,
             )
             .await?;
@@ -142,10 +208,10 @@ impl Api {
             .ok()
             .filter(|v| v.channel == channel && gwp::is_hash(&v.manifest));
         let get = || self.get("manifest").query(&[("channel", channel)]);
-        let mut request = get();
-        if let Some(v) = &installed {
-            request = request.header(header::IF_NONE_MATCH, format!("\"{}\"", v.manifest));
-        }
+        let request = match &installed {
+            Some(v) => get().header(header::IF_NONE_MATCH, format!("\"{}\"", v.manifest)),
+            None => full_document(get()),
+        };
         let mut r = request.send().await?;
         if r.status() == StatusCode::NOT_MODIFIED {
             let state = installed
@@ -156,12 +222,12 @@ impl Api {
             }
             // Corrupt local data must not prevent a full repair. The
             // unconditional retry still needs a trusted, signed response.
-            r = get().send().await?;
+            r = full_document(get()).send().await?;
         }
         if r.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let env: Envelope = serde_json::from_slice(&checked(r, gwp::MAX_MANIFEST * 2).await?)?;
+        let env: Envelope = serde_json::from_slice(&metadata(r, gwp::MAX_MANIFEST * 2).await?)?;
         let keys = self.trust.keys()?;
         ensure!(
             !keys.is_empty(),
