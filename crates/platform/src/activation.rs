@@ -163,6 +163,10 @@ impl Active {
                     && is_hash(hash))
                 && self.components.iter().all(|(p, c)| allowed_target(p)
                     && p == &c.target
+                    && (p != gwp::CEF_BOOTSTRAP
+                        || c.asset.sha256 == gwp::CEF_BOOTSTRAP_HASH
+                            && c.asset.size == gwp::CEF_BOOTSTRAP_SIZE
+                            && c.original.is_none())
                     && is_hash(&c.asset.sha256)
                     && c.original.as_deref().is_none_or(is_hash)),
             "invalid install state"
@@ -300,6 +304,12 @@ impl Layout {
                 ensure!(
                     allowed_target(&op.target)
                         && targets.insert(&op.target)
+                        && (op.target != gwp::CEF_BOOTSTRAP
+                            || op
+                                .was
+                                .iter()
+                                .chain(&op.new)
+                                .all(|hash| hash == gwp::CEF_BOOTSTRAP_HASH))
                         && op.was.as_deref().is_none_or(is_hash)
                         && op.new.as_deref().is_none_or(is_hash)
                         && op.was != op.new,
@@ -401,6 +411,12 @@ impl Layout {
             ensure!(allowed_target(path), "Недопустимый компонент.");
             let dest = safe_join(&self.game, path, true)?;
             let was = regular_hash_with(&dest, checkpoint)?;
+            if path == gwp::CEF_BOOTSTRAP {
+                ensure!(
+                    was.as_deref().is_none_or(|h| h == gwp::CEF_BOOTSTRAP_HASH),
+                    "Обнаружен сторонний файл {path}. Переместите его перед продолжением."
+                );
+            }
             let before = old.get(path);
             let after = desired.get(path);
             if let Some(c) = after {
@@ -465,6 +481,12 @@ impl Layout {
                 };
                 if path.ends_with(".dll") {
                     ensure!(pe64(&src, true)?, "Неверный формат DLL {path}")
+                }
+                if path == gwp::CEF_BOOTSTRAP {
+                    ensure!(
+                        hash == gwp::CEF_BOOTSTRAP_HASH && pe64(&src, false)?,
+                        "Неизвестный загрузчик CEF."
+                    );
                 }
                 copy_checked_with(
                     &src,

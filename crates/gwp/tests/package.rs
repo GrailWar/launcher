@@ -376,6 +376,76 @@ fn module_options() -> Result<Options> {
 }
 
 #[test]
+fn cef_bootstrap_is_limited_to_the_complete_required_module() -> Result<()> {
+    let mut m = module_options()?.module.unwrap();
+    m.architecture = "x86_64".into();
+    m.builds = vec!["27128702".into()];
+    m.directories.clear();
+    let mut files = vec![Entry {
+        path: CEF_BOOTSTRAP.into(),
+        sha256: CEF_BOOTSTRAP_HASH.into(),
+        size: CEF_BOOTSTRAP_SIZE,
+        slots: vec![0],
+    }];
+    for name in [
+        "grailwar_cef.dll",
+        "libcef.dll",
+        "html_chromium.dll",
+        "icudtl.dat",
+        "chrome_elf.dll",
+        "v8_context_snapshot.bin",
+        "resources.pak",
+        "chrome_100_percent.pak",
+        "chrome_200_percent.pak",
+        "locales/ru.pak",
+        "locales/en-us.pak",
+        "libegl.dll",
+        "libglesv2.dll",
+        "d3dcompiler_47.dll",
+        "dxcompiler.dll",
+        "dxil.dll",
+    ] {
+        files.push(Entry {
+            path: format!("bin/win64/{name}"),
+            sha256: digest(name.as_bytes()),
+            size: 1,
+            slots: vec![0],
+        });
+    }
+    let check = |meta: &Module, entries: &[Entry]| meta.validate("grailwar-cef", "native", entries);
+    check(&m, &files)?;
+    for i in 0..files.len() {
+        let mut partial = files.clone();
+        partial.remove(i);
+        assert!(check(&m, &partial).is_err());
+    }
+    for path in [
+        "bin/win64/other.exe",
+        "bin/win64/GrailWar_cef.exe",
+        "gmod_win64.exe",
+    ] {
+        assert!(!native_path(path));
+    }
+    assert!(m.validate("another", "native", &files).is_err());
+    assert!(m.validate("grailwar-cef", "resources", &files).is_err());
+    files[0].size += 1;
+    assert!(check(&m, &files).is_err());
+    files[0].size -= 1;
+    files[0].sha256 = digest(b"other");
+    assert!(check(&m, &files).is_err());
+    files[0].sha256 = CEF_BOOTSTRAP_HASH.into();
+    m.required = false;
+    assert!(check(&m, &files).is_err());
+    m.required = true;
+    m.enabled_by_default = false;
+    assert!(check(&m, &files).is_err());
+    m.enabled_by_default = true;
+    m.originals.insert(CEF_BOOTSTRAP.into(), digest(b"foreign"));
+    assert!(check(&m, &files).is_err());
+    Ok(())
+}
+
+#[test]
 fn large_single_module_and_release_asset_limits() -> Result<()> {
     let m = module_options()?.module.unwrap();
     let mut entry = Entry {

@@ -64,7 +64,16 @@ pub fn validate_layout<'a>(
     }
     Ok(())
 }
+// The only executable accepted by GWP: CEF 150.0.26 windows64 bootstrap.exe.
+// The host and the SDK must be supplied by the same signed native module.
+pub const CEF_BOOTSTRAP: &str = "bin/win64/grailwar_cef.exe";
+pub const CEF_BOOTSTRAP_SIZE: u64 = 3_175_424;
+pub const CEF_BOOTSTRAP_HASH: &str =
+    "3b8960d2dbfa1e8af9d0982a0b3a29ba5b388e4b3f03200ace16e8c189a202fc";
 pub fn native_path(path: &str) -> bool {
+    if path == CEF_BOOTSTRAP {
+        return true;
+    }
     if !checked_path(path).is_ok_and(|s| s == path) {
         return false;
     }
@@ -162,6 +171,43 @@ impl Module {
         );
         validate_layout(files.iter().map(|f| f.path.as_str()), &self.directories)?;
         let contents: BTreeMap<_, _> = files.iter().map(|f| (&f.path, &f.sha256)).collect();
+        if files
+            .iter()
+            .any(|f| f.path == CEF_BOOTSTRAP || f.path == "bin/win64/grailwar_cef.dll")
+        {
+            ensure!(
+                native
+                    && id == "grailwar-cef"
+                    && self.required
+                    && self.enabled_by_default
+                    && !self.originals.contains_key(CEF_BOOTSTRAP)
+                    && !self.originals.contains_key("bin/win64/grailwar_cef.dll")
+                    && files.iter().any(|f| f.path == CEF_BOOTSTRAP
+                        && f.sha256 == CEF_BOOTSTRAP_HASH
+                        && f.size == CEF_BOOTSTRAP_SIZE)
+                    && [
+                        "grailwar_cef.dll",
+                        "libcef.dll",
+                        "html_chromium.dll",
+                        "icudtl.dat",
+                        "chrome_elf.dll",
+                        "v8_context_snapshot.bin",
+                        "resources.pak",
+                        "chrome_100_percent.pak",
+                        "chrome_200_percent.pak",
+                        "locales/ru.pak",
+                        "locales/en-us.pak",
+                        "d3dcompiler_47.dll",
+                        "dxcompiler.dll",
+                        "dxil.dll",
+                        "libegl.dll",
+                        "libglesv2.dll"
+                    ]
+                    .iter()
+                    .all(|name| contents.contains_key(&format!("bin/win64/{name}"))),
+                "Неверная или неполная сборка GrailWar CEF."
+            );
+        }
         ensure!(
             self.originals
                 .iter()

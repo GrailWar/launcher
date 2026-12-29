@@ -229,6 +229,32 @@ fn recover_interrupted_directory_swap() -> Result<()> {
 }
 
 #[test]
+fn recovery_rejects_an_unrecognized_browser_executable() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let game = tempfile::tempdir()?;
+    let layout = Layout::new(game.path(), home.path())?;
+    let id = random_id();
+    let dir = layout.base.join("transactions").join(&id);
+    fs::create_dir_all(&dir)?;
+    let pending = layout.base.join("pending.json");
+    let backup = dir.join("old-0");
+    fs::write(&backup, b"foreign")?;
+    let target = safe_join(&layout.game, gwp::CEF_BOOTSTRAP, true)?;
+    for (was, new) in [
+        (Some(digest(b"foreign")), None),
+        (None, Some(digest(b"foreign"))),
+    ] {
+        let intent = serde_json::json!({"id":id,"addon":false,"old_addon":false,
+            "ops":[{"target":gwp::CEF_BOOTSTRAP,"was":was,"new":new}]});
+        fs::write(&pending, serde_json::to_vec(&intent)?)?;
+        assert!(layout.recover().is_err());
+        assert!(!target.try_exists()? && pending.try_exists()?);
+        assert_eq!(fs::read(&backup)?, b"foreign");
+    }
+    Ok(())
+}
+
+#[test]
 fn rollback_preflights_every_backup_and_can_resume_after_each_rename() -> Result<()> {
     let home = tempfile::tempdir()?;
     let game = tempfile::tempdir()?;
@@ -692,6 +718,26 @@ fn signed_release_from_fixture() -> Result<()> {
         .builds[0];
     record(steam.path(), build, 4)?;
     let game = crate::steam::discover(Some(steam.path()))?;
+    // Populate only the temporary library with stock bytes for the CEF
+    // rollback test. Never place those bytes in a package or a saved fixture.
+    let mut originals = BTreeMap::new();
+    if std::env::var_os("GW_TEST_CEF").is_some() {
+        let stock = crate::steam::discover(None)?;
+        assert_eq!(stock.build, game.build);
+        let cef = manifest
+            .packages
+            .iter()
+            .find(|p| p.id == "grailwar-cef")
+            .and_then(|p| p.module.as_ref())
+            .context("missing CEF")?;
+        originals.clone_from(&cef.originals);
+        assert!(originals.contains_key("bin/win64/libcef.dll"));
+        for (path, hash) in &originals {
+            let src = safe_join(&stock.directory, path, false)?;
+            assert_eq!(gwp::file_hash(&src)?, *hash);
+            fs::copy(src, safe_join(&game.directory, path, true)?)?;
+        }
+    }
     let boot: Bootstrap = serde_json::from_value(serde_json::json!({
         "protocol":crate::PROTOCOL,"servers":[],"news":[],"discord":gw_presence::Config::default(),
         "maintenance":false,"gmod_builds":[build],"updater":""
@@ -714,6 +760,10 @@ fn signed_release_from_fixture() -> Result<()> {
     keys.add_secret(Secret::new([9; 32]));
     let components = select(&manifest, &boot, &game)?;
     assert_eq!(components[RUNTIME].asset.sha256, expected);
+    let hashes = components
+        .iter()
+        .map(|(path, c)| (path.clone(), c.asset.sha256.clone()))
+        .collect();
     let manifest = Activation {
         layout: layout.clone(),
         old: layout.current()?,
@@ -729,7 +779,7 @@ fn signed_release_from_fixture() -> Result<()> {
         manifest,
         selection,
         envelope_id: id,
-        components: BTreeMap::from([(RUNTIME.into(), expected.clone())]),
+        components: hashes,
     };
     let target = game.directory.join(RUNTIME);
     assert!(!target.exists());
@@ -740,6 +790,9 @@ fn signed_release_from_fixture() -> Result<()> {
     assert_eq!(gwp::file_hash(layout.game.join(RUNTIME))?, expected);
     crate::engine::attach(root, &game, &installed, &trust)?;
     assert_eq!(gwp::file_hash(&target)?, expected);
+    for (path, hash) in &installed.components {
+        assert_eq!(gwp::file_hash(game.directory.join(path))?, *hash);
+    }
     let attached = game.directory.join(crate::activation::ADDON);
     // An opt-in snapshot lets the isolated engine lab load the actual files
     // attached by Launcher after this temporary Steam fixture is restored.
@@ -783,6 +836,14 @@ fn signed_release_from_fixture() -> Result<()> {
     }
     assert!(crate::steam::pe64(&target, true)?);
     crate::engine::restore(root, &trust)?;
+    for path in installed.components.keys() {
+        let file = game.directory.join(path);
+        if let Some(hash) = originals.get(path) {
+            assert_eq!(gwp::file_hash(file)?, *hash);
+        } else {
+            assert!(!file.try_exists()?, "orphaned native file {path}");
+        }
+    }
     assert!(!attached.join("shaders").exists());
     assert!(!attached.join("models/grailwar/motion").exists());
     assert!(!target.exists() && !crate::engine::needs_recovery(root));

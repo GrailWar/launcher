@@ -228,10 +228,15 @@ pub fn pe64(p: &Path, dll: bool) -> Result<bool> {
 }
 #[cfg(windows)]
 pub fn running() -> Result<bool> {
-    Ok(!game_processes()?.is_empty())
+    Ok(!process_snapshot(true)?.is_empty())
 }
 #[cfg(windows)]
 pub(crate) fn game_processes() -> Result<Vec<(u32, u32)>> {
+    // Standby authenticates only instances of the game's own executable.
+    process_snapshot(false)
+}
+#[cfg(windows)]
+fn process_snapshot(include_cef: bool) -> Result<Vec<(u32, u32)>> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::*,
@@ -264,7 +269,8 @@ pub(crate) fn game_processes() -> Result<Vec<(u32, u32)>> {
             if matches!(
                 name.to_ascii_lowercase().as_str(),
                 "gmod.exe" | "gmod_win64.exe" | "gmod_win32.exe"
-            ) {
+            ) || include_cef && name.eq_ignore_ascii_case("grailwar_cef.exe")
+            {
                 found.push((data.th32ProcessID, data.th32ParentProcessID));
             }
             ok = Process32NextW(handle, &mut data);
