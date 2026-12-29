@@ -135,10 +135,18 @@ impl Downloader {
         std::fs::create_dir_all(root)?;
         ensure!(!link(&root.symlink_metadata()?), "unsafe cache");
         let hosts = mirrors.to_vec();
+        #[cfg(test)]
+        let isolated = tests::OBJECT_PORT.try_with(|_| ()).is_ok();
         let client = Client::builder();
+        #[cfg(test)]
+        let client = client.no_proxy();
         let client = client
             .user_agent(concat!("GrailWar/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                #[cfg(test)]
+                if isolated {
+                    return attempt.stop();
+                }
                 if attempt.previous().len() >= 6 || !allowed(attempt.url(), &hosts) {
                     attempt.error("недоверенный адрес перенаправления")
                 } else {
@@ -287,9 +295,12 @@ impl Downloader {
         if pos == a.size {
             return Ok(());
         }
+        let target = url.clone();
+        #[cfg(test)]
+        let target = tests::transport_target(target)?;
         let mut req = self
             .client
-            .get(url.clone())
+            .get(target)
             .header("Accept-Encoding", "identity");
         if pos > 0 {
             req = req.header(RANGE, format!("bytes={pos}-"));
@@ -423,4 +434,4 @@ async fn partial_size(tmp: &Path, size: u64) -> Result<u64> {
     }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

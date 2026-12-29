@@ -5,6 +5,51 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+// Only the scoped installation test can redirect signed GitHub objects to
+// the independent HTTPS fixture. Never rewrite the signed manifest itself.
+tokio::task_local! {
+    pub(crate) static OBJECT_PORT: std::num::NonZeroU16;
+}
+
+pub(super) fn transport_target(mut url: Url) -> Result<Url> {
+    if let Ok(port) = OBJECT_PORT.try_with(|port| port.get()) {
+        ensure!(
+            url.as_str().starts_with(crate::catalog::CONTENT)
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "unexpected object origin"
+        );
+        url.set_host(Some("127.0.0.1"))?;
+        url.set_port(Some(port)).unwrap();
+    }
+    Ok(url)
+}
+
+#[tokio::test]
+async fn fixture_preserves_the_signed_path_and_refuses_other_origins() -> Result<()> {
+    let url = Url::parse(&format!("{}content/test.gwp", crate::catalog::CONTENT))?;
+    OBJECT_PORT
+        .scope(std::num::NonZeroU16::new(9443).unwrap(), async {
+            let local = transport_target(url.clone()).unwrap();
+            assert_eq!(
+                local.origin().ascii_serialization(),
+                "https://127.0.0.1:9443"
+            );
+            assert_eq!(local.path(), url.path());
+            for other in [
+                "https://github.com/other/test.gwp",
+                "https://example.invalid/test.gwp",
+                "http://127.0.0.1:1234/test.gwp",
+                "https://github.com/GrailWar/content/releases/download/x/y.gwp?other",
+            ] {
+                assert!(transport_target(Url::parse(other).unwrap()).is_err());
+            }
+        })
+        .await;
+    assert_eq!(transport_target(url.clone())?, url);
+    Ok(())
+}
+
 async fn request_headers(stream: &mut TcpStream) -> String {
     let mut buffer = [0; 4096];
     let mut used = 0;
