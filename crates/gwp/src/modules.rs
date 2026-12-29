@@ -267,12 +267,11 @@ impl Package {
     }
 }
 impl Manifest {
-    /// An explicit false may never silently disable a mandatory dependency.
-    pub fn select_modules(
-        &mut self,
+    fn enabled_modules<'a>(
+        &self,
         prefs: &BTreeMap<String, bool>,
-        build: Option<&str>,
-    ) -> Result<()> {
+        builds: impl IntoIterator<Item = &'a str> + Clone,
+    ) -> Result<BTreeSet<String>> {
         let mut active = BTreeSet::new();
         for p in &self.packages {
             if p.required()
@@ -297,12 +296,29 @@ impl Manifest {
                     p.title
                 );
                 ensure!(
-                    build.is_none_or(|b| m.compatible(b)),
+                    builds.clone().into_iter().all(|b| m.compatible(b)),
                     "Модуль «{}» несовместим с этой сборкой игры.",
                     p.title
                 );
             }
         }
+        Ok(active)
+    }
+
+    /// Check all advertised builds without duplicating the full file tables
+    /// for each BuildID. Call after validating the complete manifest.
+    pub fn validate_default_modules(&self, builds: &[String]) -> Result<()> {
+        self.enabled_modules(&BTreeMap::new(), builds.iter().map(String::as_str))?;
+        Ok(())
+    }
+
+    /// An explicit false may never silently disable a mandatory dependency.
+    pub fn select_modules(
+        &mut self,
+        prefs: &BTreeMap<String, bool>,
+        build: Option<&str>,
+    ) -> Result<()> {
+        let active = self.enabled_modules(prefs, build)?;
         self.packages.retain(|p| active.contains(&p.id));
         self.validate()
     }

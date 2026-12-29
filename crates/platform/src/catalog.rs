@@ -1,5 +1,6 @@
 //! The unsigned project directory is for navigation only. Installation
 //! requires the Web Core signature and the exact GMod envelope it names.
+pub use crate::gmod::validate_assignment as validate_gmod_assignment;
 use anyhow::{Context, Result, ensure};
 use gw_session::{Trust, VERSION};
 use gwp::{Envelope, Manifest, digest, is_hash, valid_id};
@@ -115,14 +116,12 @@ pub fn gmod_build_id(
             && ids.iter().all(|id| is_hash(id))
             && ids.windows(2).all(|p| p[0] < p[1])
             && (1..=128).contains(&builds.len())
-            && builds
-                .iter()
-                .all(|s| (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit()))
+            && builds.iter().all(|s| gwp::valid_build(s))
             && builds.windows(2).all(|p| p[0] < p[1]),
         "Проверьте состав сборки и версии Garry’s Mod."
     );
-    Version::parse(minimum)?;
-    Version::parse(&constraints.runtime)?;
+    crate::gmod::release_version(minimum)?;
+    crate::gmod::release_version(&constraints.runtime)?;
     Ok(digest(serde_json::to_vec(&Recipe {
         schema: 2,
         project_id: project,
@@ -151,7 +150,7 @@ impl Assignment {
                 && a.adapter_id == "gmod"
                 && a.adapter_version == GMOD_ADAPTER_VERSION
                 && a.project_id == project
-                && valid_id(project)
+                && crate::projects::valid_project(project)
                 && a.channel == channel
                 && channel_valid(channel)
                 && generation > 0
@@ -170,10 +169,7 @@ impl Assignment {
         Version::parse(&a.constraints.runtime)?;
         let builds = &a.constraints.gmod_builds;
         ensure!(
-            (1..=128).contains(&builds.len())
-                && builds
-                    .iter()
-                    .all(|s| (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit())),
+            (1..=128).contains(&builds.len()) && builds.iter().all(|s| gwp::valid_build(s)),
             "Неверные требования к Garry’s Mod."
         );
         if a.legacy {
@@ -232,14 +228,9 @@ impl Assignment {
         );
         trust.package_keys(&m)?;
         if !self.legacy {
+            validate_gmod_assignment(&m, &self.constraints.gmod_builds)?;
             ensure!(
-                m.components.is_empty()
-                    && m.packages.len() == self.catalog_refs.len()
-                    && m.packages.iter().any(|p| p.native()
-                        && p.module.as_ref().is_some_and(|v| v.required)
-                        && p.files
-                            .iter()
-                            .any(|f| f.path == "garrysmod/lua/bin/gmcl_grailwar_win64.dll")),
+                m.packages.len() == self.catalog_refs.len(),
                 "Проверьте Runtime и состав сборки."
             );
             for (p, r) in m.packages.iter().zip(&self.catalog_refs) {
@@ -336,6 +327,18 @@ mod tests {
     #[ignore = "Go to Rust contract, generated in shared/test-catalog.ps1"]
     fn web_assignment_vector() -> Result<()> {
         #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            allowed: bool,
+            builds: Vec<String>,
+            manifest: Manifest,
+        }
+        #[derive(Deserialize)]
+        struct Policy {
+            adapter_version: u32,
+            cases: Vec<Case>,
+        }
+        #[derive(Deserialize)]
         struct Vector {
             assignment: Envelope,
             runtime: String,
@@ -343,6 +346,17 @@ mod tests {
         }
         let path = std::path::PathBuf::from(std::env::var_os("GW_TEST_CATALOG_DIR").unwrap())
             .join("assignment.json");
+        let policy: Policy =
+            serde_json::from_slice(&std::fs::read(path.with_file_name("gmod-policy.cases"))?)?;
+        assert_eq!(policy.adapter_version, GMOD_ADAPTER_VERSION);
+        assert!(!policy.cases.is_empty());
+        for case in policy.cases {
+            let result = case
+                .manifest
+                .validate()
+                .and_then(|_| validate_gmod_assignment(&case.manifest, &case.builds));
+            assert_eq!(result.is_ok(), case.allowed, "{}: {result:?}", case.name);
+        }
         let vector: Vector = serde_json::from_slice(&std::fs::read(path)?)?;
         let public = |v| hex::encode(SigningKey::from_bytes(&[v; 32]).verifying_key().as_bytes());
         let mut trust = Trust::load()?;
