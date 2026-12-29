@@ -1,5 +1,7 @@
 // Outline icons share a 24×24 grid. Decorative shapes are hidden from assistive technology.
 const paths: Record<string,string> = {
+  library:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  calendar:'M3 5h18v16H3zM7 3v4m10-4v4M3 10h18M8 15h1m5 0h1',
   close:'M6 6l12 12M6 18 18 6',min:'M5 12h14',max:'M5 5h14v14H5z',
   external:'M7 17 18 6M7 6h11v11', right:'m9 6 6 6-6 6',down:'m6 9 6 6 6-6',
   arrow:'M4 12h16m-7-7 7 7-7 7',back:'M20 12H4m7-7-7 7 7 7',

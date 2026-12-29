@@ -28,10 +28,8 @@ export function ib(id:string,label:string,shape:string,sz=20,cls=''){
 }
 export function titlebar(nav:string){
   return `<div class="topbar" data-tauri-drag-region>
-    <div class="identity" data-tauri-drag-region><img src="/logo.png" width="48" height="48" alt=""><b>GrailWar</b></div>
     ${nav}<div class="flex-gap" data-tauri-drag-region></div>
     <button id="account" class="profile" data-action="account">${icon('user')}Профиль</button>
-    ${ib('settings','Настройки','settings',22)}
     <div class="winbuttons">${ib('minimize','Свернуть','min',18)}${ib('maximize','Развернуть или восстановить','max',16)}${ib('close','Закрыть','close',19,'shut')}</div></div>`
 }
 let timer=0
@@ -86,7 +84,7 @@ export function confirmAction(title:string,copy:string,button:string,actionId:st
 }
 export const profileView=(p:Profile)=>`<div class="profile-line">${icon('steam',34)}<div><b>${esc(p.name||p.steam)}</b><span>Steam ID · ${esc(p.steam)}</span></div></div>`
 export function profileButton(p:Profile|null){
-  html($('#account'),p?`<span class="avatar">${esc((p.name||'GW').slice(0,1).toUpperCase())}</span><b>${esc(p.name||p.steam)}</b>`:icon('steam',22)+'Войти через Steam')
+  html($('#account'),p?`<span class="avatar">${esc((p.name||'GW').slice(0,1).toUpperCase())}</span><b>${esc(p.name||p.steam)}</b>${icon('down',15)}`:icon('user',19)+'Профиль')
 }
 export const openPage=(kind:string,slug?:string)=>invoke<void>('page',{kind,slug:slug||null})
 let flow=0

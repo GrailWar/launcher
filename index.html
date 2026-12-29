@@ -5,24 +5,33 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>GrailWar Launcher</title>
   <link rel="icon" type="image/png" href="/logo.png">
-  <link rel="preload" href="/character.png" as="image">
+  <link rel="preload" href="/riverside.png" as="image">
   <link rel="preload" href="/fonts/unbounded-cyrillic-800-normal.woff2" as="font" type="font/woff2" crossorigin>
 </head>
 <body>
-  <div id="launcher">
+  <div id="launcher" data-project="grailwar">
+    <aside id="rail" aria-label="Библиотека и инструменты"></aside>
     <header id="header"></header>
     <main>
       <div id="scene" aria-hidden="true"></div>
-      <section id="hero">
-        <div class="eyebrow kicker">Ролевой сервер Garry’s Mod</div>
-        <h1>Война<br>за <span>Грааль</span></h1>
+      <section id="hero" aria-labelledby="project-title">
+        <div class="game-label">Garry’s Mod <i></i> Roleplay</div>
+        <h1 id="project-title" aria-label="GrailWar — Война за Грааль"></h1>
         <div id="server"></div>
         <div id="actions"></div>
         <div id="play-state" role="status" hidden></div>
       </section>
+      <section id="preview" hidden aria-labelledby="next-title">
+        <div class="game-label">Minecraft Java Edition <i></i> Roleplay</div>
+        <h1 id="next-title" aria-label="Enua"></h1>
+        <b class="soon">В разработке</b>
+        <p>О запуске сервера Enua расскажем в новостях GrailWar.</p>
+        <button data-action="news" class="launch">Новости GrailWar</button>
+      </section>
     </main>
     <footer>
       <button id="client" data-action="diagnostics"></button>
+      <button id="return-game" data-action="project-grailwar" hidden>Вернуться в GrailWar</button>
       <div id="transfer" hidden aria-live="polite"></div>
       <div class="flex-gap"></div>
       <div id="discord"></div>

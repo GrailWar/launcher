@@ -38,10 +38,10 @@ function counts(s:Server){
 const sessions=(o:Overview)=>(o.config?.servers||[]).filter(canJoin)
 const standby=(s:Server)=>!s.play?.title?.trim()&&s.session_title==='sleeping'
 const gameName=(s:Server)=>standby(s)?'Резервная сессия':s.play?.title?.trim()||s.session_title?.trim()||(s.state==='OFFLINE'?'Нет связи':'Нет активной сессии')
-export function serverRow(o:Overview){
-  const s=selected(o), picker=sessions(o).length>1
+export function serverRow(o:Overview,signedIn=true){
+  const s=selected(o), picker=signedIn&&sessions(o).length>1
   const name=s?gameName(s):o.problem?'Сервис клиента недоступен':o.config?'Нет активной сессии':'Поиск игры…'
-  const description=s?playInfo(s)||states[s.state]||'Нет статуса':o.problem?'Проверьте подключение':'GrailWar'
+  const description=s?(signedIn&&playInfo(s))||states[s.state]||'Нет статуса':o.problem?'Проверьте подключение':'GrailWar'
   const content=`<i class="led ${s&&isOnline(s)?'online':o.problem||s?'offline':''}"></i>
     <div><b class="ellipsis" title="${esc(name)}">${esc(name)}</b><span class="ellipsis">${esc(description)}</span></div>
     ${s?counts(s):''}`
@@ -72,11 +72,11 @@ export const privacy='Для допуска к игре GrailWar связыва�
 export function consentText(){
   return `<p>${esc(privacy)}</p><p>Эти сведения помогают проверять допуск и разбирать ограничения. Согласие можно отозвать в настройках.</p>${action('page/legal','Документы проекта','external','link')}`
 }
-export function preferences(o:Overview,tab='general',staff=false){
+export function preferences(o:Overview,tab='general',staff=false,preview=false){
   const s=o.settings
   const tabs=[['general','Основные'],['modules','Модули'],['download','Загрузка'],['discord','Discord'],['privacy','Данные']]
   show('Настройки',`<form id="preferences">
-    <nav class="tabs">${tabs.map(([name,t])=>action('tab',t,undefined,'',`data-tab="${name}"`)).join('')}</nav>
+    <nav class="tabs">${tabs.filter(([name])=>!preview||!['general','modules'].includes(name)).map(([name,t])=>action('tab',t,undefined,'',`data-tab="${name}"`)).join('')}</nav>
     <div class="panes">
     <div data-pane="general">
  <label class="pref"><b>Режим экрана</b><select name="display"><option value="default">Как в игре</option><option value="windowed" ${s.display==='windowed'?'selected':''}>В окне</option><option value="fullscreen" ${s.display==='fullscreen'?'selected':''}>Полный экран</option></select></label>
@@ -103,7 +103,7 @@ export function preferences(o:Overview,tab='general',staff=false){
     </div></div>
     <div id="module-issue" class="problem" role="alert"></div>
     <div id="form-error" class="problem" role="alert"></div>
-    <div class="row between"><button type="button" data-action="diagnostics" class="link">${icon('pulse',18)}${staff?"Диагностика":"Восстановление"}</button>
+    <div class="row between"><button type="button" data-action="diagnostics" class="link" ${preview?'hidden':''}>${icon('pulse',18)}${staff?"Диагностика":"Восстановление"}</button>
     <div class="row">${action('back','Отмена',undefined,'lite')}${action('save','Сохранить',undefined,'primary')}</div></div>
   </form>`,'settings')
   setTab(tab)

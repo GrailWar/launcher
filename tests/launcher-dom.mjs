@@ -72,6 +72,45 @@ async function fixture(identity,play=null,consent=true,auto_update=false){
   }
   return {d,click,calls,update,model,button,runs,first,second,finish,modules,catalog,errors}
 }
+{
+  const f=await fixture(null)
+  assert(f.d.querySelector('#actions [data-action="login"]'),'The guest can sign in directly')
+  assert(f.button().hidden&&f.button().disabled)
+  await f.click('library')
+  assert(f.d.querySelector('dialog').open)
+  assert.match(f.d.querySelector('dialog').textContent,/Garry’s Mod/)
+  assert.match(f.d.querySelector('dialog').textContent,/Minecraft/)
+  assert.deepEqual([...f.d.querySelectorAll('.project-card b')].map(e=>e.textContent),['GrailWar','Enua'])
+  await f.click('project-enua')
+  assert.equal(f.d.querySelector('#next-title').getAttribute('aria-label'),'Enua')
+  assert.match(f.d.querySelector('#preview .game-label').textContent,/Minecraft Java Edition/)
+  assert(f.d.querySelector('#hero').hidden)
+  assert(!f.d.querySelector('#preview').hidden)
+  assert.match(f.d.querySelector('#preview').textContent,/В разработке/)
+  await f.update()
+  assert(f.d.querySelector('#hero').hidden)
+  assert.equal(f.runs().length,0)
+  await f.click('project-grailwar')
+  assert(!f.d.querySelector('#hero').hidden)
+  assert(f.d.querySelector('#preview').hidden)
+  f.finish()
+}
+{
+  const f=await fixture(user,seat)
+  f.model.busy=true
+  f.model.progress={phase:'download',done:4,total:10,bytes_per_sec:2,remaining:6,eta_secs:3}
+  await f.update()
+  await f.click('project-enua')
+  assert(!f.d.querySelector('#hero').hidden)
+  assert(f.d.querySelector('#preview').hidden)
+  await f.click('downloads')
+  assert.match(f.d.querySelector('dialog').textContent,/40%/)
+  f.model.progress=null
+  f.model.busy=false
+  await f.update()
+  assert.match(f.d.querySelector('dialog').textContent,/Нет активных загрузок/)
+  f.finish()
+}
 for(const [u,grant] of [[null,null],[null,seat],[user,null],[user,{kind:'participant',event:0}],[user,{kind:'wrong',event:0}]]){
   const f=await fixture(u,grant)
   assert(!f.d.querySelector('[data-action="prelaunch"]'))
